@@ -87,7 +87,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.13.2")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.13.3")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):

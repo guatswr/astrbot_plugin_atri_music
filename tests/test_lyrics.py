@@ -139,11 +139,42 @@ def test_format_is_capped_and_aligned():
     text = format_lyrics_message("Song", 7, parse_lyrics(NEW))
     lines = text.splitlines()
     assert lines[0] == "《Song》· 歌词"
-    assert lines[1:6] == ["first", "一", "second", "二", "third"]
+    assert lines[1:6] == ["first", "【一】", "second", "【二】", "third"]
     assert "ichi" not in text and "对不上" not in text
     assert lines[-2:] == ["……", "https://music.163.com/song?id=7"]
     assert "fourth" in text and "fifth" not in text
     assert "ichi" in format_lyrics_message("Song", 7, parse_lyrics(NEW), romaji=True)
+
+
+@pytest.mark.parametrize("translation,expected", [
+    ("中文翻译", "【中文翻译】"),
+    ("  【原有标注】  ", "【原有标注】"),
+    ("【已有标注】！", "【已有标注】！"),
+    ("繁體中文", "【繁體中文】"),
+    ("第 2 个 test", "【第 2 个 test】"),
+    ("English translation", "English translation"),
+    ("日本語の訳", "日本語の訳"),
+    ("", ""),
+])
+def test_translation_style_matches_plain_and_forwarded_messages(translation, expected):
+    line = LyricLine(0, "原文", translation, "yuan wen")
+    lyrics = Lyrics((line,))
+    for romaji in (True, False):
+        plain = format_lyrics_message("Song", 7, lyrics, romaji=romaji)
+        (node,) = format_lyrics_nodes("Song", 7, lyrics, romaji=romaji)
+        parts = ["原文"] + (["yuan wen"] if romaji else []) + ([expected] if expected else [])
+        assert plain.splitlines()[1:-1] == parts
+        separator = "\n\n" if len(parts) > 1 else "\n"
+        assert node.split(separator)[1].splitlines() == parts
+    assert line.translation == translation
+
+
+@pytest.mark.parametrize("translation", ["译" * 120, "【" + "译" * 120 + "】"])
+def test_clipped_translation_retains_closing_bracket(translation):
+    lyrics = Lyrics((LyricLine(0, "Original", translation),))
+    expected = "【" + "译" * 97 + "…】"
+    assert format_lyrics_message("Song", 7, lyrics).splitlines()[2] == expected
+    assert format_lyrics_nodes("Song", 7, lyrics)[0].splitlines()[3] == expected
 
 
 def test_full_text_is_still_one_bounded_message():
@@ -367,8 +398,8 @@ def test_config_schema_has_no_group_whitelist():
 def test_short_forward_keeps_each_pair_in_its_own_node():
     nodes = format_lyrics_nodes("Song", 7, parse_lyrics(NEW), romaji=True)
     assert nodes == [
-        "《Song》· 歌词\n\nfirst\nichi\n一",
-        "second\n二",
+        "《Song》· 歌词\n\nfirst\nichi\n【一】",
+        "second\n【二】",
         "third",
         "fourth\n\n……\nhttps://music.163.com/song?id=7",
     ]

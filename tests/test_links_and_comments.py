@@ -319,8 +319,8 @@ def test_link_delivers_poster_voice_file_and_lyrics(voice_ok, file_ok):
             assert len(forwards) == 1
             assert forwards[0]["group_id"] == 123456
             first, second = forwards[0]["messages"]
-            assert first["data"]["content"][0]["data"]["text"] == "《Song》· 歌词\n\nfirst\n一"
-            assert second["data"]["content"][0]["data"]["text"].startswith("second\n二")
+            assert first["data"]["content"][0]["data"]["text"] == "《Song》· 歌词\n\nfirst\n【一】"
+            assert second["data"]["content"][0]["data"]["text"].startswith("second\n【二】")
         else:
             plugin.music.get_lyrics.assert_not_awaited()
             assert not forwards

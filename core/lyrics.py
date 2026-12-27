@@ -23,6 +23,8 @@ _CREDIT = re.compile(
     re.IGNORECASE,
 )
 _PURE_MUSIC = re.compile(r"纯音乐|没有填词|暂无歌词|无歌词|请欣赏")
+_HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]")
+_KANA_OR_HANGUL = re.compile(r"[\u3041-\u309f\u30a1-\u30fa\uac00-\ud7a3]")
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,27 @@ def _clip(text: str, limit: int = LINE_CHAR_LIMIT) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _format_translation(text: str) -> str:
+    """Reserve both brackets when clipping a Chinese translation."""
+    if text.startswith("【") and text.endswith("】"):
+        text = text[1:-1]
+    elif "【" in text and "】" in text:
+        return _clip(text)
+    elif not _HAN.search(text) or _KANA_OR_HANGUL.search(text):
+        return _clip(text)
+    return f"【{_clip(text, LINE_CHAR_LIMIT - 2)}】"
+
+
+def _format_line(line: LyricLine, romaji: bool) -> str:
+    parts = [_clip(line.text)]
+    if romaji and line.roman:
+        parts.append(_clip(line.roman))
+    translation = line.translation.strip()
+    if translation:
+        parts.append(_format_translation(translation))
+    return "\n".join(parts)
+
+
 def format_lyrics_message(
     title: str,
     song_id: int | str,
@@ -158,12 +181,7 @@ def format_lyrics_message(
     blocks: list[str] = []
     truncated = False
     for line in lyrics.lines:
-        parts = [_clip(line.text)]
-        if romaji and line.roman:
-            parts.append(_clip(line.roman))
-        if line.translation:
-            parts.append(_clip(line.translation))
-        block = "\n".join(parts)
+        block = _format_line(line, romaji)
         if len(blocks) >= line_cap or len(block) + 1 > budget:
             truncated = True
             break
@@ -204,12 +222,7 @@ def format_lyrics_nodes(
     nodes: list[str] = []
     current: list[str] = []
     for index, line in enumerate(lines):
-        parts = [_clip(line.text)]
-        if romaji and line.roman:
-            parts.append(_clip(line.roman))
-        if line.translation:
-            parts.append(_clip(line.translation))
-        block = "\n".join(parts)
+        block = _format_line(line, romaji)
         if index == 0:
             block = header + separator + block
         if index == len(lines) - 1:
