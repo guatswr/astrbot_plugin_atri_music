@@ -1,6 +1,7 @@
 import asyncio
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -29,6 +30,7 @@ AUDIO_QUALITY_BITRATES = {
 
 
 DOWNLOAD_LEVELS = ("hires", "lossless", "exhigh", "higher", "standard")
+SourceRequests = dict[tuple[str, int, str], asyncio.Task]
 
 
 @dataclass(frozen=True)
@@ -373,7 +375,9 @@ class MusicAPI:
             logger.warning(f"获取封面失败: {type(e).__name__}: {e}")
         return ""
 
-    async def _song_sources(self, song_id: int, quality: str) -> AsyncIterator[dict]:
+    async def _song_sources(
+        self, song_id: int, quality: str, shared_requests: SourceRequests | None = None,
+    ) -> AsyncIterator[dict]:
         """Try both API versions, retaining metadata for quality selection."""
         requests = (
             (
@@ -387,11 +391,17 @@ class MusicAPI:
         )
 
         for path, params in requests:
-            data = await self._get_json(
-                self._api_url(path),
-                params=params,
-                use_auth=True,
-            )
+            # Only share the API response within one delivery. File validation
+            # and quality fallback must never hold up the voice consumer.
+            key = (path, song_id, quality)
+            if shared_requests is None:
+                data = await self._get_json(self._api_url(path), params=params, use_auth=True)
+            else:
+                if key not in shared_requests:
+                    shared_requests[key] = asyncio.create_task(
+                        self._get_json(self._api_url(path), params=params, use_auth=True)
+                    )
+                data = await shared_requests[key]
             if not isinstance(data, dict) or data.get("code") != 200:
                 continue
             songs = data.get("data", [])
@@ -403,6 +413,8 @@ class MusicAPI:
                 continue
 
             song = songs[0]
+            if str(song.get("id", song_id)) != str(song_id) or song.get("code", 200) != 200:
+                continue
             audio_url = song.get("url", "") or ""
             if not self._is_http_url(audio_url):
                 continue
@@ -440,19 +452,15 @@ class MusicAPI:
 
     async def get_download_source(
         self, song_id: int, quality: str = DEFAULT_DOWNLOAD_QUALITY,
-        *, lossless_only: bool = False,
+        *, lossless_only: bool = False, shared_requests: SourceRequests | None = None,
     ) -> DownloadSource | None:
         """Compare complete sources, including silent downgrades from either API."""
         best = None
         best_rate = -1
         probes: dict[str, str | None] = {}
         for level_request in DOWNLOAD_LEVELS[DOWNLOAD_LEVELS.index(quality):]:
-            async for song in self._song_sources(song_id, level_request):
-                if (
-                    str(song.get("id")) != str(song_id)
-                    or song.get("code", 200) != 200
-                    or song.get("freeTrialInfo") is not None
-                ):
+            async for song in self._song_sources(song_id, level_request, shared_requests):
+                if song.get("id") is None or song.get("freeTrialInfo") is not None:
                     continue
                 url = song["url"]
                 level = song.get("level")
@@ -507,6 +515,8 @@ class MusicAPI:
         song_id: int,
         quality: str | None = None,
         allow_preview: bool = True,
+        *,
+        shared_requests: SourceRequests | None = None,
     ) -> str:
         """优先获取非试听的高音质播放地址，并兼容旧版接口。"""
         selected_quality = str(quality or self.audio_quality).strip().lower()
@@ -516,7 +526,7 @@ class MusicAPI:
             )
             selected_quality = self.audio_quality
         preview_url = ""
-        async for song in self._song_sources(song_id, selected_quality):
+        async for song in self._song_sources(song_id, selected_quality, shared_requests):
             audio_url = song["url"]
             if not song.get("freeTrialInfo"):
                 return audio_url
@@ -649,3 +659,41 @@ class MusicAPI:
         self._lyrics_inflight.clear()
         if self._session and not self._session.closed:
             await self._session.close()
+
+
+@asynccontextmanager
+async def prepare_media(
+    api: MusicAPI, song_id: int, file_quality: str | None, *, allow_preview: bool = True,
+) -> AsyncIterator[tuple[str, asyncio.Task[DownloadSource | None]]]:
+    """Yield a playable URL and a pending file lookup owned by this delivery."""
+    shared = {"shared_requests": {}} if file_quality and file_quality == api.audio_quality else {}
+
+    async def lookup_file() -> DownloadSource | None:
+        if not file_quality:
+            return None
+        try:
+            return await api.get_download_source(song_id, file_quality, **shared)
+        except Exception as error:
+            logger.warning(f"获取文件音源失败: {type(error).__name__}")
+            return None
+
+    async def lookup_voice() -> str:
+        try:
+            if not allow_preview:
+                return await api.get_song_url(song_id, allow_preview=False, **shared)
+            return await api.get_song_url(song_id, **shared)
+        except Exception as error:
+            logger.warning(f"获取语音音源失败: {type(error).__name__}")
+            return ""
+
+    file_task = asyncio.create_task(lookup_file())
+    try:
+        audio = await asyncio.create_task(lookup_voice())
+        if not audio:
+            fallback = await file_task
+            audio = fallback.url if fallback else ""
+        yield audio, file_task
+    finally:
+        if not file_task.done():
+            file_task.cancel()
+            await asyncio.gather(file_task, return_exceptions=True)

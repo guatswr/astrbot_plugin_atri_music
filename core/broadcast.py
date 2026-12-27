@@ -334,9 +334,9 @@ def format_confirm_prompt(
         target_lines += f"\n……等共 {len(groups)} 个群聊"
     greeting_preview = greeting if greeting else "（无，跳过发送）"
     items = (
-        "祝福语 → 音乐卡片 → 音乐语音 → 音频文件 → 歌词"
+        "祝福语 → 音乐卡片 → 音乐语音与音频文件（并发） → 歌词"
         if greeting
-        else "音乐卡片 → 音乐语音 → 音频文件 → 歌词"
+        else "音乐卡片 → 音乐语音与音频文件（并发） → 歌词"
     )
     return (
         "【点歌群发确认】\n"

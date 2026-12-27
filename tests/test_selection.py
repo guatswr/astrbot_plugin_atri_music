@@ -465,7 +465,7 @@ def test_play_sends_card_voice_file_and_recalls_messages():
         plugin._send_song_info = AsyncMock(return_value="")
         audio_url = "https://music.example/audio/track.flac?token=secret"
         plugin.music = SimpleNamespace(
-            download_quality="lossless",
+            download_quality="lossless", audio_quality="exhigh",
             get_song_url=AsyncMock(return_value="https://music.example/voice.mp3"),
             get_download_source=AsyncMock(
                 return_value=DownloadSource(audio_url, ".flac", "lossless", 35410798)
@@ -488,9 +488,10 @@ def test_play_sends_card_voice_file_and_recalls_messages():
             cleanup_message_ids=(101, 202),
         )
 
-        plugin._send_song_info.assert_awaited_once_with(
-            event, song, plugin.music.get_download_source.return_value
-        )
+        plugin._send_song_info.assert_awaited_once()
+        assert plugin._send_song_info.await_args.args[:2] == (event, song)
+        source_task = plugin._send_song_info.await_args.args[2]
+        assert source_task.result() == plugin.music.get_download_source.return_value
         plugin.music.get_download_source.assert_awaited_once_with(1, "lossless")
         plugin._send_card.assert_awaited_once_with(
             event,
@@ -523,7 +524,7 @@ def test_aiocq_play_delegates_remote_url_to_napcat():
         plugin._send_song_info = AsyncMock(return_value="")
         audio_url = "https://music.example/audio/track.flac?token=secret"
         plugin.music = SimpleNamespace(
-            download_quality="lossless",
+            download_quality="lossless", audio_quality="exhigh",
             get_song_url=AsyncMock(return_value="https://music.example/voice.mp3"),
             get_download_source=AsyncMock(
                 return_value=DownloadSource(audio_url, ".flac", "lossless", 35410798)

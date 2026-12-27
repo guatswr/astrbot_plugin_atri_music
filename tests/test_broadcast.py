@@ -179,12 +179,12 @@ def test_format_prompts_and_report():
     assert "共 2 个群聊（已排除 1 个）" in confirm
     assert "• 群A (1001)" in confirm
     assert "• 群B (1002)" in confirm
-    assert "祝福语 → 音乐卡片 → 音乐语音 → 音频文件 → 歌词" in confirm
+    assert "祝福语 → 音乐卡片 → 音乐语音与音频文件（并发） → 歌词" in confirm
     assert "祝大家新年快乐！" in confirm
 
     confirm_skip = format_confirm_prompt(song, "", groups)
     assert "（无，跳过发送）" in confirm_skip
-    assert "发送顺序：音乐卡片 → 音乐语音 → 音频文件 → 歌词" in confirm_skip
+    assert "发送顺序：音乐卡片 → 音乐语音与音频文件（并发） → 歌词" in confirm_skip
 
     report = BroadcastReport(
         song=song,

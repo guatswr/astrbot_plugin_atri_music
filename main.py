@@ -19,7 +19,9 @@ from astrbot.api.message_components import File, Plain
 from astrbot.core.message.components import Record
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
-from .core.music_api import DOWNLOAD_LEVELS, DownloadSource, DownloadTooLargeError, MusicAPI
+from .core.music_api import (
+    DOWNLOAD_LEVELS, DownloadSource, DownloadTooLargeError, MusicAPI, prepare_media,
+)
 from .core.lyrics import format_lyrics_message, format_lyrics_nodes
 from .core.music_card import parse_music_card, parse_music_link
 from .core.card_signer import CardSigner
@@ -85,7 +87,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.13.1")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.13.2")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -175,21 +177,31 @@ class MusicPlugin(Star):
         logger.warning(f"群 {plan.group_id} 今日未选到符合去重要求的无损歌曲")
         return True
 
+    async def _send_record(self, target: AstrMessageEvent | GroupTarget, url: str) -> bool:
+        try:
+            await self._send_aiocqhttp_message(
+                target, [{"type": "record", "data": {"file": url}}]
+            )
+            return True
+        except Exception as error:
+            logger.warning(f"群 {target.get_group_id()} 语音发送失败: {type(error).__name__}")
+            return False
+
     async def _send_daily_media(
         self, target: GroupTarget, song: dict, source: DownloadSource
     ) -> None:
         await self._send_song_info(target, song, source)
         try:
             voice = await self.music.get_song_url(song["id"], "exhigh", allow_preview=False)
-            await self._send_aiocqhttp_message(
-                target, [{"type": "record", "data": {"file": voice or source.url}}]
-            )
         except Exception as error:
-            logger.warning(f"每日推歌语音失败，继续上传文件: {type(error).__name__}")
+            logger.warning(f"每日推歌语音音源查询失败: {type(error).__name__}")
+            voice = ""
         filename = self._download_filename(song, source.url, extension=source.extension)
-        if not await self._send_aiocqhttp_download_file(
-            target, filename, source.url, source.size
-        ):
+        _, sent = await asyncio.gather(
+            self._send_record(target, voice or source.url),
+            self._send_aiocqhttp_download_file(target, filename, source.url, source.size),
+        )
+        if not sent:
             await self._send_aiocqhttp_message(
                 target, [{"type": "text", "data": {"text": source.url}}]
             )
@@ -809,7 +821,7 @@ class MusicPlugin(Star):
 
     async def _send_song_info(
         self, event: AstrMessageEvent | GroupTarget, song: dict,
-        source: DownloadSource | None = None,
+        source: DownloadSource | asyncio.Task[DownloadSource | None] | None = None,
     ) -> str:
         """Send the guide before media. Never make media depend on the guide."""
         if not isinstance(event, GroupTarget) and not self.cfg.get("song_info_poster", True):
@@ -828,13 +840,17 @@ class MusicPlugin(Star):
             if not info:
                 return
             self._apply_song_metadata(song, info.title, info.artist)
+            # Show the actual file quality only if it is known at render time.
+            ready = source
+            if isinstance(source, asyncio.Task):
+                ready = source.result() if source.done() else None
             audio = ""
-            if source:
-                quality = QUALITY_DISPLAY_NAMES.get(source.quality, source.quality)
-                fmt = source.extension.lstrip(".").upper()
+            if ready:
+                quality = QUALITY_DISPLAY_NAMES.get(ready.quality, ready.quality)
+                fmt = ready.extension.lstrip(".").upper()
                 audio = quality if quality == fmt else f"{quality}   ·   {fmt}"
-                if source.size:
-                    audio += f"   ·   {source.size / 1048576:.1f} MiB"
+                if ready.size:
+                    audio += f"   ·   {ready.size / 1048576:.1f} MiB"
             png = await asyncio.to_thread(render_poster, info, art, audio)
             if self._is_aiocqhttp_event(event):
                 encoded = base64.b64encode(png).decode("ascii")
@@ -1033,23 +1049,28 @@ class MusicPlugin(Star):
         if semaphore is None:
             semaphore = asyncio.Semaphore(LIBRARY_SEND_CONCURRENCY)
             self._library_send_semaphore = semaphore
-        try:
-            async with semaphore:
-                voice_sent = await self._send_voice(
-                    event,
-                    stored_song,
-                    stored_song["path"],
-                )
-        finally:
-            if loading_message_id is not None:
-                await self._recall_messages(event, loading_message_id)
-        file_sent = False
+
+        async def voice() -> bool:
+            try:
+                async with semaphore:
+                    return await self._send_voice(event, stored_song, stored_song["path"])
+            except Exception as error:
+                logger.warning(f"曲库语音发送失败: {type(error).__name__}")
+                return False
+            finally:
+                if loading_message_id is not None:
+                    await self._recall_messages(event, loading_message_id)
+
         if send_file:
             path = Path(stored_song["path"])
             filename = self._download_filename(stored_song, "", extension=path.suffix.lower())
-            file_sent = await self._send_download_file(event, path, filename)
+            voice_sent, file_sent = await asyncio.gather(
+                voice(), self._send_download_file(event, path, filename)
+            )
             if voice_sent and not file_sent:
                 await event.send(event.plain_result("曲库文件上传失败，请检查群文件权限和容量。"))
+        else:
+            voice_sent, file_sent = await voice(), False
         if not voice_sent and not file_sent:
             await event.send(
                 event.plain_result("曲库音频发送失败了，请联系管理员检查文件格式")
@@ -1063,53 +1084,41 @@ class MusicPlugin(Star):
         song: dict,
         cleanup_message_ids: tuple[Any, ...] = (),
     ) -> bool:
-        """群聊点歌先发语音再发完整文件，任一送达后只发送一次歌词。"""
+        """群聊点歌并发发送语音和完整文件，任一送达后只发送一次歌词。"""
         group = bool(event.get_group_id()) and not event.is_private_chat()
         if song.get("source") == "library":
             return await self._send_library_song(
                 event, song, cleanup_message_ids, send_file=group
             )
 
-        source = None
-        if group:
-            audio, source = await asyncio.gather(
-                self.music.get_song_url(song["id"]),
-                self.music.get_download_source(song["id"], self.music.download_quality),
-                return_exceptions=True,
-            )
-            if isinstance(source, asyncio.CancelledError) or isinstance(audio, asyncio.CancelledError):
-                raise asyncio.CancelledError
-            if isinstance(source, Exception):
-                logger.warning(f"获取文件音源失败: {type(source).__name__}")
-                source = None
-            if isinstance(audio, Exception):
-                logger.warning(f"获取语音音源失败: {type(audio).__name__}")
-                audio = ""
-            if not audio and source:
-                audio = source.url
-        else:
-            audio = await self.music.get_song_url(song["id"])
-        if not audio:
+        quality = self.music.download_quality if group else None
+        async with prepare_media(self.music, song["id"], quality) as (audio, file_task):
+            if not audio:
+                await self._recall_messages(event, *cleanup_message_ids)
+                await event.send(event.plain_result("呜……亚托莉暂时找不到这首歌的音源"))
+                event.stop_event()
+                return False
+
+            cover = await self._send_song_info(event, song, file_task)
+            cover = cover or await self.music.get_cover(song["id"])
+            card_sent = await self._send_card(event, song, audio, cover)
             await self._recall_messages(event, *cleanup_message_ids)
-            await event.send(event.plain_result("呜……亚托莉暂时找不到这首歌的音源"))
-            event.stop_event()
-            return False
 
-        cover = await self._send_song_info(event, song, source)
-        cover = cover or await self.music.get_cover(song["id"])
-        card_sent = await self._send_card(event, song, audio, cover)
-        await self._recall_messages(event, *cleanup_message_ids)
-        loading_message_id = await self._send_voice_loading_notice(event) if card_sent else None
-        try:
-            voice_sent = await self._send_voice(event, song, audio)
-        except Exception as error:
-            logger.warning(f"点歌语音发送失败: {type(error).__name__}")
-            voice_sent = False
-        finally:
-            if loading_message_id is not None:
-                await self._recall_messages(event, loading_message_id)
+            async def voice() -> bool:
+                notice = await self._send_voice_loading_notice(event) if card_sent else None
+                try:
+                    return await self._send_voice(event, song, audio)
+                except Exception as error:
+                    logger.warning(f"点歌语音发送失败: {type(error).__name__}")
+                    return False
+                finally:
+                    if notice is not None:
+                        await self._recall_messages(event, notice)
 
-        file_sent = await self._send_song_file(event, song, source) if source else False
+            voice_sent, file_sent = await asyncio.gather(
+                voice(), self._send_song_file(event, song, file_task, quality)
+            )
+            source = file_task.result()
         delivered = voice_sent or file_sent
         try:
             if source and not file_sent:
@@ -1259,13 +1268,18 @@ class MusicPlugin(Star):
         self,
         event: AstrMessageEvent,
         song: dict,
-        source: DownloadSource,
+        file_task: asyncio.Task[DownloadSource | None],
+        requested: str | None,
+        title: str = "",
     ) -> bool:
-        """Upload a complete source without repeating the guide, card or lyrics."""
+        """Only the file branch waits for quality fallback and format validation."""
+        source = await file_task
+        if not source or not requested:
+            return False
         audio = source.url
         filename = self._download_filename(song, audio, extension=source.extension)
         loading_message_id = await self._send_download_loading_notice(
-            event, song["name"], source.quality, self.music.download_quality
+            event, title or song["name"], source.quality, requested
         )
         try:
             if self._is_aiocqhttp_event(event):
@@ -1399,57 +1413,36 @@ class MusicPlugin(Star):
                 song = await self.music.resolve_music_link(song)
                 if not song:
                     return
-            source = await self.music.get_download_source(song["id"], "lossless")
-            if not source:
-                await event.send(event.plain_result("未获取到完整音源，已跳过下载。"))
-                return
-            await self._send_song_info(event, song, source)
-            if song.get("name") == "网易云音乐":
-                try:
-                    metadata = await asyncio.wait_for(
-                        self.music.get_song_metadata(int(song["id"])), timeout=3
-                    )
-                    if metadata:
-                        self._apply_song_metadata(song, *metadata)
-                except Exception as error:
-                    logger.debug(f"跳过补全歌曲名称: {type(error).__name__}")
-            filename = self._download_filename(song, source.url, extension=source.extension)
-            title = " ".join(song["name"].split())[:100]
-            if title == "网易云音乐":
-                title = f"网易云单曲 {song['id']}"
+            async with prepare_media(
+                self.music, song["id"], "lossless", allow_preview=False
+            ) as (voice_url, file_task):
+                if not voice_url:
+                    await event.send(event.plain_result("未获取到完整音源，已跳过下载。"))
+                    return
+                await self._send_song_info(event, song, file_task)
+                if song.get("name") == "网易云音乐":
+                    try:
+                        metadata = await asyncio.wait_for(
+                            self.music.get_song_metadata(int(song["id"])), timeout=3
+                        )
+                        if metadata:
+                            self._apply_song_metadata(song, *metadata)
+                    except Exception as error:
+                        logger.debug(f"跳过补全歌曲名称: {type(error).__name__}")
+                title = " ".join(song["name"].split())[:100]
+                if title == "网易云音乐":
+                    title = f"网易云单曲 {song['id']}"
 
-            voice_url = ""
-            try:
-                voice_url = await self.music.get_song_url(
-                    song["id"],
-                    allow_preview=False,
+                voice_sent, sent = await asyncio.gather(
+                    self._send_record(event, voice_url),
+                    self._send_song_file(event, song, file_task, "lossless", title),
                 )
-            except Exception as error:
-                logger.warning(f"获取语音直链失败，改用下载音源: {type(error).__name__}")
-            voice_url = voice_url or source.url
-            voice_sent = False
-            try:
-                await self._send_aiocqhttp_message(
-                    event,
-                    [{"type": "record", "data": {"file": voice_url}}],
-                )
-                voice_sent = True
-            except Exception as error:
-                logger.warning(f"卡片/链接语音发送失败，继续上传文件: {type(error).__name__}")
-
-            notice_id = await self._send_download_loading_notice(
-                event, title, source.quality, "lossless"
-            )
-            try:
-                sent = await self._send_aiocqhttp_download_file(
-                    event, filename, source.url, source.size
-                )
-            finally:
-                await self._recall_messages(event, notice_id)
-            if not sent:
-                await event.send(event.plain_result("歌曲文件上传失败，请检查群文件权限和容量。"))
-            if voice_sent or sent:
-                self._schedule_lyrics(event, {**song, "name": title})
+                if voice_sent or sent:
+                    self._schedule_lyrics(event, {**song, "name": title})
+                if not file_task.result():
+                    await event.send(event.plain_result("未获取到完整音源，已跳过下载。"))
+                elif not sent:
+                    await event.send(event.plain_result("歌曲文件上传失败，请检查群文件权限和容量。"))
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1100)
     async def on_library_upload_input(self, event: AstrMessageEvent):
@@ -1893,9 +1886,8 @@ class MusicPlugin(Star):
         greeting: str,
         card_json: str,
         voice_url: str,
-        filename: str,
-        file_url: str,
-        file_size: int | None,
+        song: dict,
+        file_task: asyncio.Task[DownloadSource | None],
         lyrics_nodes: list[str],
         lyrics_text: str,
     ) -> GroupDeliveryResult:
@@ -1929,30 +1921,22 @@ class MusicPlugin(Star):
                     f"群 {group.group_id} 群发音乐卡片失败: {type(error).__name__}"
                 )
 
-        if voice_url:
+        async def upload() -> bool:
+            source = await file_task
+            if not source:
+                return False
+            filename = self._download_filename(song, source.url, extension=source.extension)
             try:
-                await self._send_aiocqhttp_message(
-                    target,
-                    [{"type": "record", "data": {"file": voice_url}}],
+                return await self._send_aiocqhttp_download_file(
+                    target, filename, source.url, source.size
                 )
-                result.voice_ok = True
             except Exception as error:
-                logger.warning(
-                    f"群 {group.group_id} 群发语音失败: {type(error).__name__}"
-                )
+                logger.warning(f"群 {group.group_id} 群发音频文件失败: {type(error).__name__}")
+                return False
 
-        if file_url and filename:
-            try:
-                result.file_ok = await self._send_aiocqhttp_download_file(
-                    target,
-                    filename,
-                    file_url,
-                    file_size,
-                )
-            except Exception as error:
-                logger.warning(
-                    f"群 {group.group_id} 群发音频文件失败: {type(error).__name__}"
-                )
+        result.voice_ok, result.file_ok = await asyncio.gather(
+            self._send_record(target, voice_url), upload()
+        )
 
         if lyrics_nodes or lyrics_text:
             result.lyrics_ok = await self._send_lyrics_to_target(
@@ -1977,79 +1961,66 @@ class MusicPlugin(Star):
         try:
             song = session.song
             song_id = int(song["id"])
-            source = await self.music.get_download_source(
-                song_id,
-                self.music.download_quality,
-            )
-            voice_url = await self.music.get_song_url(song_id)
-            if not voice_url and source:
-                voice_url = source.url
-            if not voice_url and not source:
+            async with prepare_media(
+                self.music, song_id, self.music.download_quality
+            ) as (voice_url, file_task):
+                if not voice_url:
+                    await self._send_trackable_text(
+                        event,
+                        f"呜……亚托莉暂时找不到《{song['name']}》的可用音源，已终止群发",
+                    )
+                    return
+
+                cover = await self.music.get_cover(song_id)
+                card = None
+                try:
+                    card = await self.signer.sign(
+                        url=f"https://music.163.com/song?id={song_id}",
+                        audio=voice_url,
+                        title=song["name"],
+                        desc=song["artist"],
+                        image=cover,
+                        type_="163",
+                    )
+                except Exception as error:
+                    logger.warning(f"群发卡片签名失败: {type(error).__name__}")
+                card_json = json.dumps(card, ensure_ascii=False) if card else ""
+
+                lyrics_nodes, lyrics_text = await self._prepare_broadcast_lyrics(
+                    song_id,
+                    str(song.get("name", "")),
+                )
+                self_id = await self._resolve_bot_self_id(event)
+                interval = parse_broadcast_interval(
+                    self.cfg.get("broadcast_interval_seconds")
+                )
+
+                report = BroadcastReport(song=song)
+                for index, group in enumerate(session.groups):
+                    target = GroupTarget(
+                        event.bot,
+                        group.group_id,
+                        self_id=self_id,
+                    )
+                    delivery = await self._deliver_broadcast_to_group(
+                        target,
+                        group,
+                        greeting=session.greeting,
+                        card_json=card_json,
+                        voice_url=voice_url,
+                        song=song,
+                        file_task=file_task,
+                        lyrics_nodes=lyrics_nodes,
+                        lyrics_text=lyrics_text,
+                    )
+                    report.results.append(delivery)
+                    if index < len(session.groups) - 1 and interval > 0:
+                        await asyncio.sleep(interval)
+
                 await self._send_trackable_text(
                     event,
-                    f"呜……亚托莉暂时找不到《{song['name']}》的可用音源，已终止群发",
+                    format_broadcast_report(report),
                 )
-                return
-
-            file_url = source.url if source else voice_url
-            file_size = source.size if source else None
-            filename = self._download_filename(
-                song,
-                file_url,
-                extension=source.extension if source else "",
-            )
-
-            cover = await self.music.get_cover(song_id)
-            card = None
-            try:
-                card = await self.signer.sign(
-                    url=f"https://music.163.com/song?id={song_id}",
-                    audio=voice_url,
-                    title=song["name"],
-                    desc=song["artist"],
-                    image=cover,
-                    type_="163",
-                )
-            except Exception as error:
-                logger.warning(f"群发卡片签名失败: {type(error).__name__}")
-            card_json = json.dumps(card, ensure_ascii=False) if card else ""
-
-            lyrics_nodes, lyrics_text = await self._prepare_broadcast_lyrics(
-                song_id,
-                str(song.get("name", "")),
-            )
-            self_id = await self._resolve_bot_self_id(event)
-            interval = parse_broadcast_interval(
-                self.cfg.get("broadcast_interval_seconds")
-            )
-
-            report = BroadcastReport(song=song)
-            for index, group in enumerate(session.groups):
-                target = GroupTarget(
-                    event.bot,
-                    group.group_id,
-                    self_id=self_id,
-                )
-                delivery = await self._deliver_broadcast_to_group(
-                    target,
-                    group,
-                    greeting=session.greeting,
-                    card_json=card_json,
-                    voice_url=voice_url,
-                    filename=filename,
-                    file_url=file_url,
-                    file_size=file_size,
-                    lyrics_nodes=lyrics_nodes,
-                    lyrics_text=lyrics_text,
-                )
-                report.results.append(delivery)
-                if index < len(session.groups) - 1 and interval > 0:
-                    await asyncio.sleep(interval)
-
-            await self._send_trackable_text(
-                event,
-                format_broadcast_report(report),
-            )
         finally:
             running.discard(platform_id)
 

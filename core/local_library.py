@@ -1,6 +1,8 @@
 import hashlib
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -35,10 +37,12 @@ class LocalMusicLibrary:
             stale_file.unlink(missing_ok=True)
         self._initialize_database()
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database_path)
-        connection.row_factory = sqlite3.Row
-        return connection
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        # SQLite's transaction context commits or rolls back but does not close.
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            yield connection
 
     def _initialize_database(self) -> None:
         with self._connect() as connection:
