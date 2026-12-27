@@ -44,20 +44,20 @@
         "default": "exhigh"
     },
     "song_info_poster": {
-        "description": "发送听歌手册",
-        "hint": "在网易云点歌及卡片或链接自动下载前发送歌曲科普图。电台声音使用独立的电台手册，缺失的信息会自动省略",
+        "description": "发送唱片档案和声音档案",
+        "hint": "网易云歌曲显示随封面配色的唱片档案，电台节目显示声音档案。页眉条形码对应歌曲 ID 或节目 ID，缺失的信息会自动省略。",
         "type": "bool",
         "default": true
     },
     "auto_download_music_card": {
         "description": "自动解析网易云音乐卡片",
-        "hint": "在 aiocqhttp 群聊中收到网易云单曲卡片时，自动发送听歌手册、音乐语音、无损优先歌曲群文件与歌词",
+        "hint": "在 aiocqhttp 群聊中收到网易云单曲卡片时，自动发送唱片档案、音乐语音、无损优先歌曲群文件与歌词",
         "type": "bool",
         "default": true
     },
     "auto_download_music_link": {
         "description": "自动解析网易云单曲和电台声音链接",
-        "hint": "在 aiocqhttp 群聊中识别网易云单曲、电台声音及 163cn.tv 短链，自动发送听歌手册、音乐语音、无损优先群文件与歌词。电台声音需要音乐 API 支持 /dj/program/detail",
+        "hint": "在 aiocqhttp 群聊中识别网易云单曲、电台声音及 163cn.tv 短链，自动发送对应档案、音乐语音、无损优先群文件与歌词。电台声音需要音乐 API 支持 /dj/program/detail",
         "type": "bool",
         "default": true
     },

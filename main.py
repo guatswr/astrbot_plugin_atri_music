@@ -87,7 +87,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.13.3")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.13.4")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -865,7 +865,7 @@ class MusicPlugin(Star):
         try:
             await asyncio.wait_for(send(), timeout=5)
         except Exception as error:
-            logger.warning(f"跳过听歌手册，继续发送歌曲: {type(error).__name__}")
+            logger.warning(f"跳过档案图片，继续发送歌曲: {type(error).__name__}")
         return info.cover if info else ""
 
     def _lyrics_allowed(self, event: AstrMessageEvent, song: dict) -> bool:

@@ -8,19 +8,13 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
+from .cover_palette import CLASSIC, Palette, cover_palette
+from .id_barcode import barcode_widths
 from .song_info import ProgramInfo, SongInfo
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 FONT = ASSETS / "fonts/DroidSansFallback.ttf"
-INK = "#1B3237"
-HEAD_INK = "#1A3136"
-PAPER = "#FBF7F1"
-CORAL = "#E66A4E"
-MUTED = "#6D7E82"
-MAST_BG, MAST_LINE, MAST_MUTED = "#CFDEDE", "#BACCCC", "#6D8488"
-HERO_BG, HERO_SUB, TRACK_BG = "#DDE8E7", "#3F5B60", "#B8C9C9"
-BPM_BG, BPM_LINE, ROW_LINE = "#F1E6D6", "#B5AEA2", "#E6DDD0"
 MAST_H = 84
 RECORD_DY = 10
 WIDTH = 1000
@@ -126,25 +120,38 @@ def _vinyl() -> Image.Image:
     return disc
 
 
-def _sleeve(art: bytes, size: int = 236) -> Image.Image:
+def _sleeve(art: bytes, size: int) -> tuple[Image.Image, bool]:
+    """Decode once for both rendering and color extraction; never sample fallback art."""
     if art:
         try:
             with Image.open(BytesIO(art), formats=("JPEG", "PNG", "WEBP")) as cover:
                 if cover.width * cover.height <= 4000000:
-                    return ImageOps.fit(cover.convert("RGB"), (size, size), Image.Resampling.LANCZOS)
+                    if "A" in cover.getbands() or "transparency" in cover.info:
+                        rgba = ImageOps.fit(
+                            cover.convert("RGBA"), (size, size), Image.Resampling.LANCZOS
+                        )
+                        if rgba.getchannel("A").getbbox():
+                            rgb = Image.new("RGB", rgba.size, "white")
+                            rgb.paste(rgba, mask=rgba)
+                            return rgb, True
+                    else:
+                        return ImageOps.fit(
+                            cover.convert("RGB"), (size, size), Image.Resampling.LANCZOS
+                        ), True
         except (OSError, ValueError, Image.DecompressionBombError):
             pass
     with Image.open(ASSETS / "fallback_cover.png") as fallback:
-        return ImageOps.fit(fallback.convert("RGB"), (size, size), Image.Resampling.LANCZOS)
+        image = ImageOps.fit(fallback.convert("RGB"), (size, size), Image.Resampling.LANCZOS)
+        return image, False
 
 
-def _record(pic: Image.Image, art: bytes) -> None:
+def _record(pic: Image.Image, sleeve: Image.Image) -> None:
     disc = _vinyl()
     pic.paste(disc, (33, 78 + RECORD_DY), disc)
     mask = Image.new("L", (944, 944))
     ImageDraw.Draw(mask).ellipse((0, 0, 943, 943), fill=255)
     mask = mask.resize((236, 236), Image.Resampling.LANCZOS)
-    pic.paste(_sleeve(art), (113, 158 + RECORD_DY), mask)
+    pic.paste(sleeve, (113, 158 + RECORD_DY), mask)
 
 
 def _song_rows(info: SongInfo, audio: str) -> list[tuple[str, str]]:
@@ -201,13 +208,13 @@ def _style_lines(desc: str) -> list[str]:
     return lines
 
 
-def _radio_hero(pic: Image.Image, info: ProgramInfo, art: bytes) -> None:
+def _radio_hero(pic: Image.Image, info: ProgramInfo, sleeve: Image.Image) -> None:
     draw = ImageDraw.Draw(pic)
-    draw.rectangle((0, 84, WIDTH, 483), HEAD_INK)
+    draw.rectangle((0, 84, WIDTH, 483), CLASSIC.title)
     mask = Image.new("L", (308, 308))
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, 307, 307), 18, fill=255)
     draw.rounded_rectangle((58, 137, 366, 445), 18, fill="#10252A")
-    pic.paste(_sleeve(art, 308), (50, 129), mask)
+    pic.paste(sleeve, (50, 129), mask)
     meta = []
     if info.episode:
         meta.append(f"第 {info.episode:02} 期")
@@ -219,30 +226,58 @@ def _radio_hero(pic: Image.Image, info: ProgramInfo, art: bytes) -> None:
     lines = [s for s in _two_lines(title, size, 535) if s]
     for i, line in enumerate(lines):
         draw.text((410, 252 + 60*i - 30*(len(lines)-1)), line,
-                  font=_font(size), fill=PAPER, stroke_width=1, anchor="lm")
+                  font=_font(size), fill=CLASSIC.paper, stroke_width=1, anchor="lm")
     if info.artist:
         draw.text((411, 354), _fit("主播   " + info.artist, 32, 536),
-                  font=_font(32), fill=HERO_BG, anchor="lm")
+                  font=_font(32), fill=CLASSIC.hero, anchor="lm")
     for i in range(55):
         x = 413 + i * 10
         draw.line((x, 439, x, 413 if i % 5 == 0 else 426), "#8BA8A7", 3)
-    draw.line((682, 402, 682, 442), CORAL, 6)
+    draw.line((682, 402, 682, 442), CLASSIC.accent, 6)
+
+
+def _masthead(draw, text, palette: Palette, title: str, number: str) -> None:
+    draw.rectangle((0, 0, WIDTH, MAST_H - 1), palette.mast)
+    draw.line((0, MAST_H - 1, WIDTH, MAST_H - 1), palette.mast_line, 1)
+    draw.rounded_rectangle((50, 21, 148, 63), 7, palette.title)
+    text(99, 41, "ATRI", 26, palette.mast, 1, "mm")
+    text(168, 41, title, 35, palette.title, 1)
+
+    widths = barcode_widths(number)
+    if not widths:
+        return
+    # Two pixels per module and clear space on both sides, even for 18 digits.
+    end = 950 - round(_font(26).getlength(number)) - 44
+    x = end - 2 * sum(widths)
+    bar_color = palette.title
+    if palette.dark:
+        # Some barcode readers cannot detect light bars on a dark background.
+        draw.rounded_rectangle((x - 20, 21, end + 19, 63), 7, palette.mast_text)
+        bar_color = palette.mast
+    for index, width in enumerate(widths):
+        if index % 2 == 0:
+            draw.rectangle((x, 25, x + 2 * width - 1, 58), bar_color)
+        x += 2 * width
+    text(950, 41, number, 26, palette.title, anchor="rm")
 
 
 def render_poster(info: SongInfo | ProgramInfo, art: bytes = b"", audio: str = "") -> bytes:
     """Build a song or radio guide, reserving space only for available data."""
+    radio = isinstance(info, ProgramInfo)
+    sleeve, has_cover = _sleeve(art, 308 if radio else 236)
+    palette = cover_palette(sleeve) if has_cover and not radio else CLASSIC
     if isinstance(info, ProgramInfo):
         rows = [(k, v) for k, v in (
             ("所属电台", info.station), ("节目分类", info.category),
             ("发布时间", info.published), ("本次下载", audio),
         ) if v]
-        mast, number = "电台手册", f"PROGRAM   {info.program_id}"
+        mast, number = "声音档案", str(info.program_id)
         style_lines, chips, similar, tip = [], [], (), None
         stats = info.stats
         bpm = 0
     else:
         rows = _song_rows(info, audio)
-        mast, number = "听歌手册", f"TRACK   {info.song_id}"
+        mast, number = "唱片档案", str(info.song_id)
         style_lines = _style_lines(info.style_desc)
         chips = [(tag, True) for tag in info.instruments] + [
             (tag, False) for tag in info.tags if tag not in info.instruments
@@ -253,29 +288,23 @@ def render_poster(info: SongInfo | ProgramInfo, art: bytes = b"", audio: str = "
     height += (100 if chips else 0) + (148 if stats else 0)
     height += (94 + 44 * len(style_lines)) if style_lines else 0
     height += 206 if similar else 0
-    pic = Image.new("RGB", (WIDTH, height), PAPER)
+    pic = Image.new("RGB", (WIDTH, height), palette.paper)
     draw = ImageDraw.Draw(pic)
 
-    def text(x, y, value, size, color=INK, stroke=0, anchor="lm"):
+    def text(x, y, value, size, color=palette.ink, stroke=0, anchor="lm"):
         draw.text((x, y), value, font=_font(size), fill=color,
                   stroke_width=stroke, anchor=anchor)
 
-    draw.rectangle((0, 0, WIDTH, 483), HERO_BG)
-    draw.rectangle((0, 0, WIDTH, MAST_H - 1), MAST_BG)
-    draw.line((0, MAST_H - 1, WIDTH, MAST_H - 1), MAST_LINE, 1)
-    for i, h in enumerate((7, 15, 22, 11, 17, 6)):
-        x = 51 + i * 10
-        draw.rounded_rectangle((x, 42-h, x+5, 42+h), 3, CORAL)
-    text(133, 41, "ATRI   /   " + mast, 34, HEAD_INK, 1)
-    text(950, 41, number, 26, MAST_MUTED, anchor="rm")
+    draw.rectangle((0, 0, WIDTH, 483), palette.hero)
+    _masthead(draw, text, palette, mast, number)
     if isinstance(info, ProgramInfo):
-        _radio_hero(pic, info, art)
+        _radio_hero(pic, info, sleeve)
     else:
-        _song_hero(pic, draw, text, info, art)
+        _song_hero(pic, draw, text, info, sleeve, palette)
     if bpm:
-        _beat_guide(draw, text, bpm)
+        _beat_guide(draw, text, bpm, palette)
     if stats:
-        draw.rectangle((0, y, WIDTH, y+147), BPM_BG)
+        draw.rectangle((0, y, WIDTH, y+147), palette.beat)
         for i, (label, count) in enumerate(stats):
             x = 50 + int((i + 0.5) * 900 / len(stats))
             if count >= 100000000:
@@ -284,8 +313,8 @@ def render_poster(info: SongInfo | ProgramInfo, art: bytes = b"", audio: str = "
                 value = f"{count / 10000:.1f} 万"
             else:
                 value = f"{count:,}"
-            text(x, y+53, value, 38, HEAD_INK, 1, "mm")
-            text(x, y+106, label, 28, HERO_SUB, anchor="mm")
+            text(x, y+53, value, 38, palette.ink, 1, "mm")
+            text(x, y+106, label, 28, palette.secondary, anchor="mm")
         y += 148
     if chips:
         x = 50
@@ -294,9 +323,10 @@ def render_poster(info: SongInfo | ProgramInfo, art: bytes = b"", audio: str = "
             width = round(_font(29).getlength(label)) + 48
             if x + width > 950:
                 break
-            color = "#F8DED0" if instrument else HERO_BG
+            color = palette.instrument if instrument else palette.tag
             draw.rounded_rectangle((x, y+25, x+width, y+81), 28, color)
-            text(x+24, y+53, label, 29, "#923F2B" if instrument else HERO_SUB, 1)
+            label_color = palette.instrument_text if instrument else palette.secondary
+            text(x+24, y+53, label, 29, label_color, 1)
             x += width + 14
         y += 100
     if style_lines and isinstance(info, SongInfo):
@@ -304,64 +334,65 @@ def render_poster(info: SongInfo | ProgramInfo, art: bytes = b"", audio: str = "
         heading = "曲风小百科   /   " + genre
         if info.style_en:
             heading += "   " + info.style_en
-        text(51, y+38, _fit(heading, 33, 892), 33, INK, 1)
+        text(51, y+38, _fit(heading, 33, 892), 33, palette.ink, 1)
         for i, line in enumerate(style_lines):
-            text(51, y+91 + i*44, line, 31, HERO_SUB)
+            text(51, y+91 + i*44, line, 31, palette.secondary)
         y += 94 + 44 * len(style_lines)
-        draw.line((50, y, 950, y), ROW_LINE, 2)
+        draw.line((50, y, 950, y), palette.rule, 2)
     for label, value in rows:
         if len(label) > 5:
             label = label.replace("、", "·")
         label_size = 28 if len(label) > 5 else 31
         label_width = min(415, max(177, int(_font(label_size).getlength(label)) + 30))
         if label in ("副歌片段", "单曲获奖", "单曲提名", "专辑获奖", "专辑提名"):
-            draw.rectangle((29, y+20, 36, y+52), CORAL)
-        text(51, y+36, _fit(label, label_size, label_width-20), label_size, MUTED)
+            draw.rectangle((29, y+20, 36, y+52), palette.accent)
+        text(51, y+36, _fit(label, label_size, label_width-20), label_size, palette.muted)
         width = 894 - label_width
         value_size = 34 if _font(34).getlength(value) <= width else 29
-        text(51+label_width, y+36, _fit(value, value_size, width), value_size, INK, 1)
+        text(51+label_width, y+36, _fit(value, value_size, width), value_size, palette.ink, 1)
         y += 72
-        draw.line((50, y, 950, y), ROW_LINE, 1)
+        draw.line((50, y, 950, y), palette.rule, 1)
     if similar:
-        draw.rectangle((0, y, WIDTH, y+205), "#E7EFED")
-        text(51, y+43, "相似推荐", 30, HERO_SUB, 1)
+        draw.rectangle((0, y, WIDTH, y+205), palette.related)
+        text(51, y+43, "相似推荐", 30, palette.secondary, 1)
         for i, (name, artist) in enumerate(similar):
             x = 51 + i*470
             width = 418 if len(similar) > 1 else 892
             if i:
-                draw.line((490, y+83, 490, y+172), MAST_LINE, 2)
-            text(x, y+103, _fit(name, 35, width), 35, HEAD_INK, 1)
-            text(x, y+158, _fit(artist, 29, width), 29, HERO_SUB)
+                draw.line((490, y+83, 490, y+172), palette.mast_line, 2)
+            text(x, y+103, _fit(name, 35, width), 35, palette.ink, 1)
+            text(x, y+158, _fit(artist, 29, width), 29, palette.secondary)
         y += 206
     if tip:
         heading, body, side = tip
-        text(51, y+48, heading, 33, INK, 1)
+        text(51, y+48, heading, 33, palette.ink, 1)
         if side:
-            text(949, y+48, side, 27, MUTED, anchor="rm")
+            text(949, y+48, side, 27, palette.muted, anchor="rm")
         first, second = _two_lines(body, 31, 894)
-        text(51, y+101, first, 31, MUTED)
+        text(51, y+101, first, 31, palette.muted)
         if second:
-            text(51, y+146, second, 31, MUTED)
+            text(51, y+146, second, 31, palette.muted)
         y += 195
-        draw.line((50, y, 950, y), ROW_LINE, 1)
-    draw.rectangle((51, y+47, 60, y+81), CORAL)
-    radio = isinstance(info, ProgramInfo)
+        draw.line((50, y, 950, y), palette.rule, 1)
+    draw.rectangle((51, y+47, 60, y+81), palette.accent)
     credit = "网易云音乐电台" if radio else "网易云音乐与歌曲百科"
-    text(80, y+64, "资料来自" + credit, 27, MUTED)
-    text(949, y+64, "ATRI   /   " + ("RADIO" if radio else "MUSIC"), 27, INK, 1, "rm")
+    text(80, y+64, "资料来自" + credit, 27, palette.muted)
+    text(949, y+64, "ATRI   /   " + ("RADIO" if radio else "MUSIC"), 27, palette.ink, 1, "rm")
     buf = BytesIO()
     pic.save(buf, "PNG")
     return buf.getvalue()
 
 
-def _song_hero(pic: Image.Image, draw, text, info: SongInfo, art: bytes) -> None:
-    _record(pic, art)
+def _song_hero(
+    pic: Image.Image, draw, text, info: SongInfo, sleeve: Image.Image, palette: Palette,
+) -> None:
+    _record(pic, sleeve)
     if info.duration:
-        text(462, 143, _clock(info.duration), 36, HERO_SUB, 1)
-        draw.line((595, 144, 950, 144), TRACK_BG, 5)
+        text(462, 143, _clock(info.duration), 36, palette.subtitle, 1)
+        draw.line((595, 144, 950, 144), palette.track, 5)
         if info.chorus:
             a, b = (595 + round(t / info.duration * 355) for t in info.chorus)
-            draw.line((a, 144, b, 144), CORAL, 12)
+            draw.line((a, 144, b, 144), palette.highlight, 12)
     size = 56 if _font(56).getlength(info.title) <= 966 else 44
     rest = info.title
     lines = []
@@ -378,21 +409,21 @@ def _song_hero(pic: Image.Image, draw, text, info: SongInfo, art: bytes) -> None
     step = size + 12
     top = 266 - (len(lines)-1) * step // 2
     for i, line in enumerate(lines):
-        text(461, top + i * step, line, size, HEAD_INK, 1)
-    text(462, 400, _fit(info.artist, 35, 485), 35, HERO_SUB, 1)
+        text(461, top + i * step, line, size, palette.title, 1)
+    text(462, 400, _fit(info.artist, 35, 485), 35, palette.subtitle, 1)
 
 
-def _beat_guide(draw, text, bpm: float) -> None:
-    draw.rectangle((0, 484, WIDTH, 709), BPM_BG)
-    text(50, 550, f"{bpm:g} BPM", 57, HEAD_INK, 2)
-    text(52, 634, "每分钟的拍数", 30, MUTED)
+def _beat_guide(draw, text, bpm: float, palette: Palette) -> None:
+    draw.rectangle((0, 484, WIDTH, 709), palette.beat)
+    text(50, 550, f"{bpm:g} BPM", 57, palette.ink, 2)
+    text(52, 634, "每分钟的拍数", 30, palette.muted)
     interval = 60 / bpm
     seconds = f"{interval:.2f}".rstrip("0").rstrip(".")
     hint = f"跟着节拍，每隔约 {seconds} 秒轻拍一下"
-    text(394, 547, hint, 29 if len(seconds) > 4 else 31, HEAD_INK, 1)
-    draw.line((411, 618, 930, 618), BPM_LINE, 3)
+    text(394, 547, hint, 29 if len(seconds) > 4 else 31, palette.ink, 1)
+    draw.line((411, 618, 930, 618), palette.beat_line, 3)
     for i in range(5):
         x = 411 + i * 129
-        draw.ellipse((x-12, 606, x+12, 630), CORAL if not i else HEAD_INK)
+        draw.ellipse((x-12, 606, x+12, 630), palette.accent if not i else palette.ink)
         elapsed = f"{interval*i:.2f}".rstrip("0").rstrip(".")
-        text(x, 664, elapsed + "s", 24, MUTED, anchor="mm")
+        text(x, 664, elapsed + "s", 24, palette.muted, anchor="mm")

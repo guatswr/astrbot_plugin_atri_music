@@ -119,9 +119,9 @@ def test_long_titles_with_art_and_optional_fields():
         assert image.getpixel((231, 276))[0] > 240  # Cover center
         assert image.getpixel((119, 164))[0] < 100  # Outside the circular mask
         assert image.getpixel((390, 276))[0] < 100  # Grooves
-        assert image.getpixel((53, 109)) == (221, 232, 231)  # Hero background
-        assert image.getpixel((20, 20)) == (207, 222, 222)  # Masthead
-        assert image.getpixel((20, 83)) == (186, 204, 204)  # Masthead divider
+        for xy in [(53, 109), (20, 20), (20, 83)]:
+            red, green, blue = image.getpixel(xy)
+            assert red > green and red > blue
         assert image.height < 1000
 
 
