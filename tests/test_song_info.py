@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 from PIL import Image
 
 from core.music_api import MusicAPI
-from core.song_info import SongInfo, lyric_types, parse_song_info
+from core.song_info import SongInfo, lyric_types, parse_program_info, parse_song_info, parse_style
 from core.song_poster import render_poster
 
 
@@ -100,11 +100,11 @@ def test_parallel_fetch_partial_failure_lyric_fallback_and_cache():
             return {"code": 404}
 
         api._get_json = AsyncMock(side_effect=fetch)
-        api._album_art = AsyncMock(return_value=b"")
+        api.get_guide_art = AsyncMock(return_value=b"")
         info, _ = await api.get_song_info(33367332)
         assert info.lyrics == ("原文",) and info.bpm == 0
         assert (await api.get_song_info(33367332))[0] == info
-        api._album_art.assert_awaited_once()
+        api.get_guide_art.assert_awaited_once()
         await api.close()
         assert not api._info_cache
 
@@ -123,3 +123,133 @@ def test_long_titles_with_art_and_optional_fields():
         assert image.getpixel((20, 20)) == (207, 222, 222)  # Masthead
         assert image.getpixel((20, 83)) == (186, 204, 204)  # Masthead divider
         assert image.height < 1000
+
+
+def _wiki_response(*blocks):
+    return {"data": {"blocks": [{"rnData": {"blocks": [
+        {"blockInfo": {"blockName": name, "wikiSubElementVos": rows}}
+        for name, rows in blocks
+    ]}}]}}
+
+
+def _basic_rows():
+    return [
+        {"title": "曲风", "wikiSubMetaVos": [{"id": "1118", "text": "摇滚-独立摇滚"}]},
+        {"title": "乐器", "content": "含电吉他、钢琴、钢琴"},
+        {"title": "推荐标签", "wikiSubMetaVos": [None, {"text": "放松"}, {"text": "放松"}]},
+    ]
+
+
+def test_track_and_album_awards_have_distinct_scopes_and_aliases():
+    track = dict(_track(), tns=["中文译名"], alia=["中文译名", "原曲：示例", "其他名称"])
+    award = {"title": "第35届金曲奖", "subTitle": "年度歌曲奖", "content": "提名"}
+    album = dict(award, subTitle="年度专辑奖")
+    wiki = _wiki_response(
+        ("基本信息", _basic_rows()), ("获奖记录", [award]),
+        ("专辑荣誉", [album, dict(album, content="获")]),
+        ("其他作品", [dict(award, content="获")]),
+    )
+    info = parse_song_info(track["id"], {
+        "song/detail": {"songs": [track]}, "song/wiki/info": wiki,
+    })
+    assert info.awards == (
+        ("单曲提名", "第35届金曲奖 · 年度歌曲奖"),
+        ("专辑获奖", "第35届金曲奖 · 年度专辑奖"),
+    )
+    assert info.aliases == (("译名", "中文译名"), ("原曲", "示例"), ("别名", "其他名称"))
+    assert info.genre == "摇滚-独立摇滚" and info.style_id == 1118
+    assert info.instruments == ("电吉他", "钢琴") and info.tags == ("放松",)
+
+
+def test_similar_songs_skip_current_id_invalid_and_duplicate_entries():
+    def resource(key, name):
+        return {"resourceId": key, "resourceType": "SONG", "uiElement": {
+            "mainTitle": {"title": name}, "subTitles": [{"title": "歌手"}],
+        }}
+
+    resources = [
+        None, resource("33367332", "当前歌曲"), resource("bad", "无效"),
+        resource(2, "甲"), resource("2", "重复"), resource(3, "甲"),
+        resource(4, "乙"), resource(5, "丙"),
+    ]
+    info = parse_song_info(33367332, {
+        "song/detail": {"songs": [_track()]},
+        "song/wiki/summary": {"data": {"blocks": [
+            {"code": "SONG_PLAY_ABOUT_SIMILAR_SONG", "creatives": [{"resources": resources}]},
+            {"code": "SONG_PLAY_ABOUT_SONG_BASIC", "creatives": [{
+                "uiElement": {"mainTitle": {"title": "推荐标签"}},
+                "resources": [resource(6, "温暖")],
+            }]},
+        ]}},
+    })
+    assert info.similar == (("甲", "歌手"), ("乙", "歌手"))
+    assert info.tags == ("温暖",)
+
+
+def test_style_lookup_cached_across_songs_and_optional_on_timeout():
+    async def run():
+        api = MusicAPI("https://api.example", cookie="test-only")
+        lookups = []
+
+        async def fetch(url, *, params):
+            if url.endswith("/song/detail"):
+                return {"songs": [dict(_track(), id=params["ids"])]}
+            if url.endswith("/song/wiki/info"):
+                return _wiki_response(("基本信息", _basic_rows()))
+            if url.endswith("/style/detail"):
+                lookups.append(params)
+                if len(lookups) > 1:
+                    raise asyncio.TimeoutError
+                return {"data": {"tagId": 1118, "enName": "Indie Rock", "desc": "独⽴摇滚"}}
+            return {}
+
+        api._get_json = fetch
+        api.get_guide_art = AsyncMock(return_value=b"")
+        for i in (11, 12):
+            info, _ = await api.get_song_info(i)
+            assert info.style_desc == "独立摇滚" and info.style_en == "Indie Rock"
+        assert lookups == [{"tagId": 1118}]
+        api._style_cache.clear()
+        info, _ = await api.get_song_info(13)
+        assert info and not info.style_desc and info.instruments
+        assert len(lookups) == 2
+        await api.close()
+        assert not api._style_cache
+
+    asyncio.run(run())
+    assert parse_style(1, {"data": {"tagId": 2, "desc": "wrong"}}) == ("", "")
+    assert parse_style(1, {"code": 500, "data": {"tagId": 1, "desc": "bad"}}) == ("", "")
+
+
+def test_program_metadata_fallback_and_bounds():
+    info = parse_program_info(2499993683, {
+        "name": "长标题" * 150, "serialNum": 1, "duration": 62464,
+        "coverUrl": "https://p1.music.126.net.bad.example/pic.jpg",
+        "radio": {"name": "电台", "category": "翻唱", "secondCategory": "乐器演奏",
+                  "picUrl": "https://p1.music.126.net/valid.jpg"},
+        "dj": {"nickname": "主播"}, "listenerCount": 1234, "likedCount": 0,
+        "shareCount": -1, "commentCount": True, "createTime": 1647788310571,
+    })
+    assert info.episode == 1 and info.duration == 62
+    assert info.station == "电台" and info.category == "翻唱 / 乐器演奏"
+    assert info.published == "2022-03-20" and info.artist == "主播"
+    assert info.stats == (("收听", 1234), ("点赞", 0))
+    assert info.cover == "https://p1.music.126.net/valid.jpg"
+    sparse = parse_program_info(2, {"radio": [], "dj": None, "duration": "invalid"})
+    assert not sparse.stats and not sparse.cover
+    with Image.open(BytesIO(render_poster(info, b"invalid"))) as rich:
+        with Image.open(BytesIO(render_poster(sparse))) as basic:
+            assert rich.width == basic.width == 1000
+            assert basic.height < rich.height < 1200
+
+
+def test_enriched_poster_caps_long_text_and_preserves_comment():
+    info = SongInfo(
+        1, "标题", "歌手", genre="摇滚-独立摇滚", style_desc="曲风介绍" * 100,
+        instruments=("电吉他",), tags=("放松",), hot_comment="评论",
+        similar=(("推荐曲目" * 100, "长名字" * 100), ("第二首", "另一位")),
+    )
+    with Image.open(BytesIO(render_poster(info))) as image:
+        assert image.width == 1000
+        assert 1300 < image.height < 1500
+        image.verify()

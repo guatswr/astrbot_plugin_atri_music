@@ -163,6 +163,35 @@ def test_program_share_uses_main_song_for_delivery(short):
     asyncio.run(run())
 
 
+def test_program_guide_reuses_detail_instead_of_backing_track():
+    async def run():
+        plugin = link_plugin(nodejs_base_url="https://api.example")
+        del plugin._send_song_info
+        plugin.music._get_json = AsyncMock(return_value={"code": 200, "program": {
+            "id": 2499993683, "name": "声音", "mainSongId": 1930053444,
+            "radio": {"name": "电台"}, "coverUrl": "https://p1.music.126.net/test.jpg",
+        }})
+        plugin.music.get_song_info = AsyncMock()
+        plugin.music.get_guide_art = AsyncMock(return_value=b"")
+        plugin.music.get_song_url = AsyncMock(return_value="")
+        event = card_event(PROGRAM_SHARE, group="1234")
+        await plugin.on_music_card(event)
+        while plugin._background_tasks:
+            await asyncio.gather(*plugin._background_tasks)
+        plugin.music._get_json.assert_awaited_once()
+        plugin.music.get_song_info.assert_not_awaited()
+        plugin.music.get_guide_art.assert_awaited_once_with("https://p1.music.126.net/test.jpg")
+        messages = [
+            call.kwargs["message"][0]["type"] for call in event.bot.api.call_action.await_args_list
+            if call.args[0] == "send_group_msg"
+        ]
+        assert messages[:2] == ["image", "record"]
+        plugin._send_aiocqhttp_download_file.assert_awaited_once()
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("location,status", [
     ("https://evil.example/?url=https://music.163.com/song?id=1", 302),
     ("https://music.163.com/playlist?id=1", 302),

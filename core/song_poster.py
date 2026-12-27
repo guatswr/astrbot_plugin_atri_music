@@ -1,5 +1,6 @@
 ﻿"""Render a compact listening guide locally, without uploading user data."""
 
+import re
 from functools import lru_cache
 from io import BytesIO
 from math import cos, hypot, pi
@@ -7,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from .song_info import SongInfo
+from .song_info import ProgramInfo, SongInfo
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
@@ -36,9 +37,13 @@ def _likes(count: int) -> str:
 def _two_lines(text: str, size: int, width: int) -> tuple[str, str]:
     """Wrap into two lines; hide whatever does not fit behind an ellipsis."""
     font = _font(size)
-    cut = len(text)
-    while cut and font.getlength(text[:cut]) > width:
-        cut -= 1
+    cut, high = 0, len(text)
+    while cut < high:
+        mid = (cut + high + 1) // 2
+        if font.getlength(text[:mid]) <= width:
+            cut = mid
+        else:
+            high = mid - 1
     return text[:cut], (_fit(text[cut:], size, width) if text[cut:] else "")
 
 
@@ -121,16 +126,16 @@ def _vinyl() -> Image.Image:
     return disc
 
 
-def _sleeve(art: bytes) -> Image.Image:
+def _sleeve(art: bytes, size: int = 236) -> Image.Image:
     if art:
         try:
             with Image.open(BytesIO(art), formats=("JPEG", "PNG", "WEBP")) as cover:
                 if cover.width * cover.height <= 4000000:
-                    return ImageOps.fit(cover.convert("RGB"), (236, 236), Image.Resampling.LANCZOS)
+                    return ImageOps.fit(cover.convert("RGB"), (size, size), Image.Resampling.LANCZOS)
         except (OSError, ValueError, Image.DecompressionBombError):
             pass
     with Image.open(ASSETS / "fallback_cover.png") as fallback:
-        return ImageOps.fit(fallback.convert("RGB"), (236, 236), Image.Resampling.LANCZOS)
+        return ImageOps.fit(fallback.convert("RGB"), (size, size), Image.Resampling.LANCZOS)
 
 
 def _record(pic: Image.Image, art: bytes) -> None:
@@ -142,17 +147,16 @@ def _record(pic: Image.Image, art: bytes) -> None:
     pic.paste(_sleeve(art), (113, 158 + RECORD_DY), mask)
 
 
-def render_poster(info: SongInfo, art: bytes = b"", audio: str = "") -> bytes:
-    """Build one image, removing absent facts and shortening long credit lists."""
+def _song_rows(info: SongInfo, audio: str) -> list[tuple[str, str]]:
     facts = [
-        ("专辑", info.album), ("发行日期", info.released),
+        *info.aliases, ("专辑", info.album), ("发行日期", info.released),
         ("曲风", info.genre), ("语种", info.language),
-        *info.credits, ("歌词版本", "  /  ".join(info.lyrics)),
-        ("本次下载", audio),
     ]
     if info.chorus:
         start, end = info.chorus
-        facts.insert(4, ("副歌片段", f"{_clock(start)}  –  {_clock(end)}"))
+        facts.append(("副歌片段", f"{_clock(start)}  –  {_clock(end)}"))
+    facts.extend([*info.credits, *info.awards, ("歌词版本", "  /  ".join(info.lyrics)),
+                  ("本次下载", audio)])
     stats = []
     if info.popularity is not None:
         stats.append(f"热度 {info.popularity}")
@@ -162,19 +166,93 @@ def render_poster(info: SongInfo, art: bytes = b"", audio: str = "") -> bytes:
         stats.append("有 MV")
     if stats:
         facts.append(("网易云", "   ·   ".join(stats)))
-    rows = [(k, v) for k, v in facts if v]
-    y = 484 + (226 if info.bpm else 0)
+    return [(k, v) for k, v in facts if v]
+
+
+def _tip(info: SongInfo) -> tuple[str, str, str] | None:
     if info.hot_comment:
         user = _fit(info.hot_comment_user, 33, 430) if info.hot_comment_user else ""
-        tip = (
+        return (
             "热门评论" + (f"   /   {user}" if user else ""),
             info.hot_comment,
             _likes(info.hot_comment_likes) if info.hot_comment_likes else "",
         )
+    guide = _listening_tip(info)
+    return ("听听看   /   " + guide[0], guide[1], "") if guide else None
+
+
+def _style_lines(desc: str) -> list[str]:
+    """Prefer complete sentences within three lines of mobile-sized text."""
+    sentences = re.split(r"(?<=[。！？])", desc)
+    body = ""
+    for part in sentences:
+        if body and _font(31).getlength(body + part) > 2640:
+            break
+        body += part
+    lines = []
+    while body and len(lines) < 3:
+        line = _fit(body, 31, 894)
+        if line != body and len(lines) < 2:
+            line = line[:-1]
+            if body[len(line)] in "，、。；：！？）”":
+                line = line[:-1]
+        lines.append(line)
+        body = body[len(line):].lstrip()
+    return lines
+
+
+def _radio_hero(pic: Image.Image, info: ProgramInfo, art: bytes) -> None:
+    draw = ImageDraw.Draw(pic)
+    draw.rectangle((0, 84, WIDTH, 483), HEAD_INK)
+    mask = Image.new("L", (308, 308))
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 307, 307), 18, fill=255)
+    draw.rounded_rectangle((58, 137, 366, 445), 18, fill="#10252A")
+    pic.paste(_sleeve(art, 308), (50, 129), mask)
+    meta = []
+    if info.episode:
+        meta.append(f"第 {info.episode:02} 期")
+    if info.duration:
+        meta.append(_clock(info.duration))
+    draw.text((411, 157), "    /    ".join(meta), font=_font(32), fill="#F5A48D", anchor="lm")
+    title = info.title or info.station or "网易云电台"
+    size = 54 if _font(54).getlength(title) <= 535 else 45
+    lines = [s for s in _two_lines(title, size, 535) if s]
+    for i, line in enumerate(lines):
+        draw.text((410, 252 + 60*i - 30*(len(lines)-1)), line,
+                  font=_font(size), fill=PAPER, stroke_width=1, anchor="lm")
+    if info.artist:
+        draw.text((411, 354), _fit("主播   " + info.artist, 32, 536),
+                  font=_font(32), fill=HERO_BG, anchor="lm")
+    for i in range(55):
+        x = 413 + i * 10
+        draw.line((x, 439, x, 413 if i % 5 == 0 else 426), "#8BA8A7", 3)
+    draw.line((682, 402, 682, 442), CORAL, 6)
+
+
+def render_poster(info: SongInfo | ProgramInfo, art: bytes = b"", audio: str = "") -> bytes:
+    """Build a song or radio guide, reserving space only for available data."""
+    if isinstance(info, ProgramInfo):
+        rows = [(k, v) for k, v in (
+            ("所属电台", info.station), ("节目分类", info.category),
+            ("发布时间", info.published), ("本次下载", audio),
+        ) if v]
+        mast, number = "电台手册", f"PROGRAM   {info.program_id}"
+        style_lines, chips, similar, tip = [], [], (), None
+        stats = info.stats
+        bpm = 0
     else:
-        guide = _listening_tip(info)
-        tip = ("听听看   /   " + guide[0], guide[1], "") if guide else None
-    height = y + len(rows) * 76 + 130 + (195 if tip else 0)
+        rows = _song_rows(info, audio)
+        mast, number = "听歌手册", f"TRACK   {info.song_id}"
+        style_lines = _style_lines(info.style_desc)
+        chips = [(tag, True) for tag in info.instruments] + [
+            (tag, False) for tag in info.tags if tag not in info.instruments
+        ]
+        similar, tip, stats, bpm = info.similar, _tip(info), (), info.bpm
+    y = 484 + (226 if bpm else 0)
+    height = y + len(rows) * 72 + 130 + (195 if tip else 0)
+    height += (100 if chips else 0) + (148 if stats else 0)
+    height += (94 + 44 * len(style_lines)) if style_lines else 0
+    height += 206 if similar else 0
     pic = Image.new("RGB", (WIDTH, height), PAPER)
     draw = ImageDraw.Draw(pic)
 
@@ -188,8 +266,95 @@ def render_poster(info: SongInfo, art: bytes = b"", audio: str = "") -> bytes:
     for i, h in enumerate((7, 15, 22, 11, 17, 6)):
         x = 51 + i * 10
         draw.rounded_rectangle((x, 42-h, x+5, 42+h), 3, CORAL)
-    text(133, 41, "ATRI   /   听歌手册", 34, HEAD_INK, 1)
-    text(950, 41, f"TRACK   {info.song_id}", 26, MAST_MUTED, anchor="rm")
+    text(133, 41, "ATRI   /   " + mast, 34, HEAD_INK, 1)
+    text(950, 41, number, 26, MAST_MUTED, anchor="rm")
+    if isinstance(info, ProgramInfo):
+        _radio_hero(pic, info, art)
+    else:
+        _song_hero(pic, draw, text, info, art)
+    if bpm:
+        _beat_guide(draw, text, bpm)
+    if stats:
+        draw.rectangle((0, y, WIDTH, y+147), BPM_BG)
+        for i, (label, count) in enumerate(stats):
+            x = 50 + int((i + 0.5) * 900 / len(stats))
+            if count >= 100000000:
+                value = f"{count / 100000000:.1f} 亿"
+            elif count >= 1000000:
+                value = f"{count / 10000:.1f} 万"
+            else:
+                value = f"{count:,}"
+            text(x, y+53, value, 38, HEAD_INK, 1, "mm")
+            text(x, y+106, label, 28, HERO_SUB, anchor="mm")
+        y += 148
+    if chips:
+        x = 50
+        for tag, instrument in chips:
+            label = _fit(tag, 29, 200)
+            width = round(_font(29).getlength(label)) + 48
+            if x + width > 950:
+                break
+            color = "#F8DED0" if instrument else HERO_BG
+            draw.rounded_rectangle((x, y+25, x+width, y+81), 28, color)
+            text(x+24, y+53, label, 29, "#923F2B" if instrument else HERO_SUB, 1)
+            x += width + 14
+        y += 100
+    if style_lines and isinstance(info, SongInfo):
+        genre = info.genre.split(" / ")[0].split("-", 1)[-1]
+        heading = "曲风小百科   /   " + genre
+        if info.style_en:
+            heading += "   " + info.style_en
+        text(51, y+38, _fit(heading, 33, 892), 33, INK, 1)
+        for i, line in enumerate(style_lines):
+            text(51, y+91 + i*44, line, 31, HERO_SUB)
+        y += 94 + 44 * len(style_lines)
+        draw.line((50, y, 950, y), ROW_LINE, 2)
+    for label, value in rows:
+        if len(label) > 5:
+            label = label.replace("、", "·")
+        label_size = 28 if len(label) > 5 else 31
+        label_width = min(415, max(177, int(_font(label_size).getlength(label)) + 30))
+        if label in ("副歌片段", "单曲获奖", "单曲提名", "专辑获奖", "专辑提名"):
+            draw.rectangle((29, y+20, 36, y+52), CORAL)
+        text(51, y+36, _fit(label, label_size, label_width-20), label_size, MUTED)
+        width = 894 - label_width
+        value_size = 34 if _font(34).getlength(value) <= width else 29
+        text(51+label_width, y+36, _fit(value, value_size, width), value_size, INK, 1)
+        y += 72
+        draw.line((50, y, 950, y), ROW_LINE, 1)
+    if similar:
+        draw.rectangle((0, y, WIDTH, y+205), "#E7EFED")
+        text(51, y+43, "相似推荐", 30, HERO_SUB, 1)
+        for i, (name, artist) in enumerate(similar):
+            x = 51 + i*470
+            width = 418 if len(similar) > 1 else 892
+            if i:
+                draw.line((490, y+83, 490, y+172), MAST_LINE, 2)
+            text(x, y+103, _fit(name, 35, width), 35, HEAD_INK, 1)
+            text(x, y+158, _fit(artist, 29, width), 29, HERO_SUB)
+        y += 206
+    if tip:
+        heading, body, side = tip
+        text(51, y+48, heading, 33, INK, 1)
+        if side:
+            text(949, y+48, side, 27, MUTED, anchor="rm")
+        first, second = _two_lines(body, 31, 894)
+        text(51, y+101, first, 31, MUTED)
+        if second:
+            text(51, y+146, second, 31, MUTED)
+        y += 195
+        draw.line((50, y, 950, y), ROW_LINE, 1)
+    draw.rectangle((51, y+47, 60, y+81), CORAL)
+    radio = isinstance(info, ProgramInfo)
+    credit = "网易云音乐电台" if radio else "网易云音乐与歌曲百科"
+    text(80, y+64, "资料来自" + credit, 27, MUTED)
+    text(949, y+64, "ATRI   /   " + ("RADIO" if radio else "MUSIC"), 27, INK, 1, "rm")
+    buf = BytesIO()
+    pic.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _song_hero(pic: Image.Image, draw, text, info: SongInfo, art: bytes) -> None:
     _record(pic, art)
     if info.duration:
         text(462, 143, _clock(info.duration), 36, HERO_SUB, 1)
@@ -216,48 +381,18 @@ def render_poster(info: SongInfo, art: bytes = b"", audio: str = "") -> bytes:
         text(461, top + i * step, line, size, HEAD_INK, 1)
     text(462, 400, _fit(info.artist, 35, 485), 35, HERO_SUB, 1)
 
-    if info.bpm:
-        draw.rectangle((0, 484, WIDTH, 709), BPM_BG)
-        text(50, 550, f"{info.bpm:g} BPM", 57, HEAD_INK, 2)
-        text(52, 634, "每分钟的拍数", 30, MUTED)
-        interval = 60 / info.bpm
-        seconds = f"{interval:.2f}".rstrip("0").rstrip(".")
-        hint = f"跟着节拍，每隔约 {seconds} 秒轻拍一下"
-        text(394, 547, hint, 29 if len(seconds) > 4 else 31, HEAD_INK, 1)
-        draw.line((411, 618, 930, 618), BPM_LINE, 3)
-        for i in range(5):
-            x = 411 + i * 129
-            draw.ellipse((x-12, 606, x+12, 630), CORAL if not i else HEAD_INK)
-            elapsed = f"{interval*i:.2f}".rstrip("0").rstrip(".")
-            text(x, 664, elapsed + "s", 24, MUTED, anchor="mm")
 
-    for label, value in rows:
-        if len(label) > 5:
-            label = label.replace("、", "·")
-        label_size = 28 if len(label) > 5 else 31
-        label_width = min(415, max(177, int(_font(label_size).getlength(label)) + 30))
-        if label == "副歌片段":
-            draw.rectangle((29, y+23, 36, y+55), CORAL)
-        text(51, y+39, _fit(label, label_size, label_width-20), label_size, MUTED)
-        width = 894 - label_width
-        value_size = 34 if _font(34).getlength(value) <= width else 29
-        text(51+label_width, y+39, _fit(value, value_size, width), value_size, INK, 1)
-        y += 76
-        draw.line((50, y, 950, y), ROW_LINE, 1)
-    if tip:
-        heading, body, side = tip
-        text(51, y+48, heading, 33, INK, 1)
-        if side:
-            text(949, y+48, side, 27, MUTED, anchor="rm")
-        first, second = _two_lines(body, 31, 894)
-        text(51, y+101, first, 31, MUTED)
-        if second:
-            text(51, y+146, second, 31, MUTED)
-        y += 195
-        draw.line((50, y, 950, y), ROW_LINE, 1)
-    draw.rectangle((51, y+47, 60, y+81), CORAL)
-    text(80, y+64, "资料来自网易云音乐与歌曲百科", 27, MUTED)
-    text(949, y+64, "ATRI   /   MUSIC", 27, INK, 1, "rm")
-    buf = BytesIO()
-    pic.save(buf, "PNG")
-    return buf.getvalue()
+def _beat_guide(draw, text, bpm: float) -> None:
+    draw.rectangle((0, 484, WIDTH, 709), BPM_BG)
+    text(50, 550, f"{bpm:g} BPM", 57, HEAD_INK, 2)
+    text(52, 634, "每分钟的拍数", 30, MUTED)
+    interval = 60 / bpm
+    seconds = f"{interval:.2f}".rstrip("0").rstrip(".")
+    hint = f"跟着节拍，每隔约 {seconds} 秒轻拍一下"
+    text(394, 547, hint, 29 if len(seconds) > 4 else 31, HEAD_INK, 1)
+    draw.line((411, 618, 930, 618), BPM_LINE, 3)
+    for i in range(5):
+        x = 411 + i * 129
+        draw.ellipse((x-12, 606, x+12, 630), CORAL if not i else HEAD_INK)
+        elapsed = f"{interval*i:.2f}".rstrip("0").rstrip(".")
+        text(x, 664, elapsed + "s", 24, MUTED, anchor="mm")

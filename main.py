@@ -85,7 +85,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.12.2")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.13.0")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -822,7 +822,11 @@ class MusicPlugin(Star):
             nonlocal info
             from .core.song_poster import render_poster
 
-            info, art = await self.music.get_song_info(int(song["id"]))
+            if song.get("program"):
+                info = song["program"]
+                art = await self.music.get_guide_art(info.cover)
+            else:
+                info, art = await self.music.get_song_info(int(song["id"]))
             if not info:
                 return
             self._apply_song_metadata(song, info.title, info.artist)

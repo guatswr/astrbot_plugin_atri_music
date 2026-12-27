@@ -1,7 +1,7 @@
 import asyncio
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -10,7 +10,7 @@ from astrbot.api import logger
 
 from .lyrics import Lyrics, parse_lyrics
 from .music_card import music_id, parse_music_url
-from .song_info import SongInfo, lyric_types, parse_song_info
+from .song_info import SongInfo, lyric_types, parse_program_info, parse_song_info, parse_style
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=4)
 DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=300, connect=10, sock_read=60)
@@ -72,6 +72,7 @@ class MusicAPI:
         self.download_quality = normalized_download_quality
         self._session = None
         self._info_cache: dict[int, tuple[float, SongInfo, bytes]] = {}
+        self._style_cache: dict[int, tuple[float, str, str]] = {}
         self._info_slots = asyncio.Semaphore(2)
         self._lyrics_cache: dict[int, tuple[float, Lyrics | None]] = {}
         self._lyrics_inflight: dict[int, asyncio.Task] = {}
@@ -180,17 +181,12 @@ class MusicAPI:
         song_id = music_id(track.get("id")) or music_id(program.get("mainSongId"))
         if not song_id:
             return None
-        dj = program.get("dj")
-        artist = dj.get("nickname") if isinstance(dj, dict) else None
-        title = program.get("name")
-        if not isinstance(title, str) or not title.strip():
-            title = track.get("name")
-        title = title.strip() if isinstance(title, str) else ""
-        artist = artist.strip() if isinstance(artist, str) else ""
+        info = parse_program_info(program_id, program)
         return {
             "id": song_id,
-            "name": title or "网易云音乐",
-            "artist": artist or str(song_id),
+            "name": info.title or "网易云音乐",
+            "artist": info.artist or str(song_id),
+            "program": info,
             "source": "link",
         }
 
@@ -249,7 +245,7 @@ class MusicAPI:
             })
         return songs
 
-    async def _album_art(self, url: str) -> bytes:
+    async def get_guide_art(self, url: str) -> bytes:
         """Fetch a small NetEase thumbnail without forwarding login headers."""
         if not url:
             return b""
@@ -269,6 +265,26 @@ class MusicAPI:
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             pass
         return b""
+
+    async def _style_info(self, tag_id: int) -> tuple[str, str]:
+        """Share genre descriptions across tracks and briefly cache misses."""
+        if not tag_id:
+            return "", ""
+        cached = self._style_cache.get(tag_id)
+        if cached and cached[0] > time.monotonic():
+            return cached[1], cached[2]
+        try:
+            data = await asyncio.wait_for(self._get_json(
+                self._api_url("style/detail"), params={"tagId": tag_id}
+            ), timeout=1.2)
+            name, desc = parse_style(tag_id, data)
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError):
+            name, desc = "", ""
+        if tag_id not in self._style_cache and len(self._style_cache) >= 128:
+            self._style_cache.pop(next(iter(self._style_cache)))
+        ttl = 86400 if desc else 90
+        self._style_cache[tag_id] = (time.monotonic() + ttl, name, desc)
+        return name, desc
 
     async def get_song_info(self, song_id: int) -> tuple[SongInfo | None, bytes]:
         """Fetch public metadata concurrently and cache only normalized facts."""
@@ -308,7 +324,11 @@ class MusicAPI:
             info = parse_song_info(song_id, dict(zip(paths, values)))
             if not info:
                 return None, b""
-            art = await self._album_art(info.cover)
+            art, style = await asyncio.gather(
+                self.get_guide_art(info.cover), self._style_info(info.style_id)
+            )
+            if style[1]:
+                info = replace(info, style_en=style[0], style_desc=style[1])
             if song_id not in self._info_cache and len(self._info_cache) >= 24:
                 self._info_cache.pop(next(iter(self._info_cache)))
             ttl = 1800 if info.genre and info.bpm else 90
@@ -626,6 +646,7 @@ class MusicAPI:
 
     async def close(self):
         self._info_cache.clear()
+        self._style_cache.clear()
         self._lyrics_cache.clear()
         for task in list(self._lyrics_inflight.values()):
             task.cancel()
