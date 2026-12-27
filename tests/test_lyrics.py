@@ -161,6 +161,7 @@ def lyric_plugin():
     plugin._send_trackable_text = AsyncMock()
     plugin._send_lyrics_forward = AsyncMock()
     plugin._send_song_info = AsyncMock(return_value="")
+    plugin._send_aiocqhttp_download_file = AsyncMock(return_value=True)
     plugin._send_card = AsyncMock(return_value=True)
     plugin._send_voice_loading_notice = AsyncMock(return_value=1)
     plugin._send_download_loading_notice = AsyncMock(return_value=1)
@@ -181,11 +182,12 @@ async def settle(plugin):
     await asyncio.gather(*plugin._background_tasks)
 
 
-def test_play_triggers_exactly_one_lyric_message_after_voice():
+def test_play_triggers_exactly_one_lyric_message_after_voice_and_file():
     async def run():
         plugin = lyric_plugin()
         plugin._send_voice = AsyncMock(return_value=True)
         assert await plugin._send_song(FakeEvent(), dict(SONG)) is True
+        plugin._send_aiocqhttp_download_file.assert_awaited_once()
         await settle(plugin)
         plugin.music.get_lyrics.assert_awaited_once_with(1)
         plugin._send_lyrics_forward.assert_awaited_once()
@@ -196,13 +198,71 @@ def test_play_triggers_exactly_one_lyric_message_after_voice():
     asyncio.run(run())
 
 
-def test_download_triggers_exactly_one_lyric_message_after_upload():
+def test_failed_voice_still_triggers_one_lyric_message_after_upload():
     async def run():
         plugin = lyric_plugin()
         plugin._send_aiocqhttp_download_file = AsyncMock(return_value=True)
-        assert await plugin._send_download(FakeEvent(), dict(SONG)) is True
+        plugin._send_voice = AsyncMock(return_value=False)
+        assert await plugin._send_song(FakeEvent(), dict(SONG)) is True
+        plugin._send_aiocqhttp_download_file.assert_awaited_once()
         await settle(plugin)
         plugin.music.get_lyrics.assert_awaited_once_with(1)
+        plugin._send_lyrics_forward.assert_awaited_once()
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["missing", "timeout"])
+def test_no_full_source_keeps_voice_and_never_uploads_preview(failure):
+    async def run():
+        plugin = lyric_plugin()
+        plugin.music.get_download_source = AsyncMock(return_value=None)
+        if failure == "timeout":
+            plugin.music.get_download_source.side_effect = asyncio.TimeoutError
+        plugin._send_voice = AsyncMock(return_value=True)
+        event = FakeEvent()
+        assert await plugin._send_song(event, dict(SONG))
+        plugin._send_voice.assert_awaited_once()
+        plugin._send_aiocqhttp_download_file.assert_not_awaited()
+        plugin._send_download_loading_notice.assert_not_awaited()
+        assert "完整音源" in event.sent[0]
+        await settle(plugin)
+        plugin._send_lyrics_forward.assert_awaited_once()
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_file_upload_error_falls_back_once_and_keeps_voice_lyrics():
+    async def run():
+        plugin = lyric_plugin()
+        plugin._send_voice = AsyncMock(return_value=True)
+        plugin._send_aiocqhttp_download_file.side_effect = RuntimeError("upload")
+        plugin._send_download_loading_notice.return_value = 77
+        event = FakeEvent()
+        assert await plugin._send_song(event, dict(SONG))
+        plugin._recall_messages.assert_awaited_with(event, 77)
+        assert len(event.sent) == 1 and event.sent[0].endswith("https://cdn.example/a.flac")
+        await settle(plugin)
+        plugin._send_lyrics_forward.assert_awaited_once()
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_full_source_can_replace_missing_voice_url():
+    async def run():
+        plugin = lyric_plugin()
+        plugin.music.get_song_url.side_effect = asyncio.TimeoutError
+        plugin.music.download_quality = "hires"
+        plugin._send_voice = AsyncMock(return_value=True)
+        event = FakeEvent()
+        assert await plugin._send_song(event, dict(SONG))
+        plugin.music.get_download_source.assert_awaited_once_with(1, "hires")
+        plugin._send_voice.assert_awaited_once_with(event, SONG, "https://cdn.example/a.flac")
+        plugin._send_aiocqhttp_download_file.assert_awaited_once()
+        await settle(plugin)
         plugin._send_lyrics_forward.assert_awaited_once()
         await plugin.terminate()
 
@@ -216,7 +276,7 @@ def test_failed_delivery_does_not_trigger():
         plugin._send_aiocqhttp_download_file = AsyncMock(return_value=False)
         event = FakeEvent()
         assert await plugin._send_song(event, dict(SONG)) is False
-        assert await plugin._send_download(event, dict(SONG)) is False
+        assert len(event.sent) == 1 and "https://cdn.example/a.flac" in event.sent[0]
         assert not plugin._background_tasks
         plugin.music.get_lyrics.assert_not_awaited()
         await plugin.terminate()
@@ -231,7 +291,8 @@ def test_private_chat_gets_nothing_and_any_group_gets_lyrics():
         plugin._send_aiocqhttp_download_file = AsyncMock(return_value=True)
         private = FakeEvent(group="")
         await plugin._send_song(private, dict(SONG))
-        await plugin._send_download(private, dict(SONG))
+        plugin.music.get_download_source.assert_not_awaited()
+        plugin._send_aiocqhttp_download_file.assert_not_awaited()
         assert not plugin._background_tasks
         plugin.music.get_lyrics.assert_not_awaited()
         await plugin._send_song(FakeEvent(group="any-group"), dict(SONG))

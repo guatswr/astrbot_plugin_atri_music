@@ -631,11 +631,7 @@ class MusicAPI:
 
     @staticmethod
     def format_search_result(songs: list, operation: str = "play") -> str:
-        actions = {
-            "download": "下载",
-            "broadcast": "准备群发",
-        }
-        action = actions.get(operation, "播放")
+        action = "准备群发" if operation == "broadcast" else "播放"
         lines = ["高性能的亚托莉为你找到了这些歌曲！"]
         for i, s in enumerate(songs, 1):
             source = "[曲库] " if s.get("source") == "library" else ""

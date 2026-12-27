@@ -335,13 +335,13 @@ def test_search_result_uses_atri_voice():
     assert "亚托莉马上为你播放" in result
 
 
-def test_download_search_result_uses_download_action():
+def test_broadcast_search_result_uses_broadcast_action():
     result = MusicAPI.format_search_result(
         [{"name": "Song", "artist": "Artist"}],
-        operation="download",
+        operation="broadcast",
     )
 
-    assert "亚托莉马上为你下载" in result
+    assert "亚托莉马上为你准备群发" in result
 
 
 def test_search_result_marks_local_library_song():
