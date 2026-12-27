@@ -56,8 +56,8 @@
         "default": true
     },
     "auto_download_music_link": {
-        "description": "自动解析网易云歌曲链接",
-        "hint": "在 aiocqhttp 群聊中收到网易云单曲链接（如 https://music.163.com/#/song?id=...）时，自动发送听歌手册、音乐语音、无损优先歌曲群文件与歌词",
+        "description": "自动解析网易云单曲和电台声音链接",
+        "hint": "在 aiocqhttp 群聊中识别网易云单曲、电台声音及 163cn.tv 短链，自动发送听歌手册、音乐语音、无损优先群文件与歌词。电台声音需要音乐 API 支持 /dj/program/detail",
         "type": "bool",
         "default": true
     },

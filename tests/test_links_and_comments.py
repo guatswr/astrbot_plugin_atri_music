@@ -2,7 +2,7 @@
 import json
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from PIL import Image
@@ -17,6 +17,12 @@ from astrbot_plugin_music_pro.core.music_api import DownloadSource
 URL = (
     "https://music.163.com/#/song?id=33367332"
     "&uct2=U2FsdGVkX1/wbp/yzoEhzseTg7VkWimcj+CR04I+ZiE="
+)
+SHORT_SHARE = "分享草东没有派对的单曲《但》:\xa0https://163cn.tv/bocynyJy\xa0(来自@网易云音乐)"
+PROGRAM_SHARE = (
+    "分享了#奥委会中华台北队队歌#的声音《声音：中华台北奥委会会歌》:\xa0"
+    "https://y.music.163.com/m/program?id=2499993683&uct2=test%2B"
+    "&djId=1458095127&app_version=9.6.45\xa0(来自@网易云音乐)"
 )
 
 
@@ -35,6 +41,10 @@ def test_song_links_are_recognised(text):
     None, "", "https://music.163.com/playlist?id=1",
     "https://evil.example/song?id=1", "https://music.163.com.evil.example/song?id=1",
     "music.163.com/song?id=1",
+    "https://163cn.tv.evil.example/bocynyJy", "https://163cn.tv/abc/def",
+    "https://163cn.tv/@evil.example", "https://163cn.tv/bocynyJy%2Fabc",
+    "https://y.music.163.com/m/program?djId=1458095127",
+    "https://music.163.com/program?id=0&djId=1458095127",
 ])
 def test_other_links_are_ignored(text):
     assert parse_music_link(text) is None
@@ -92,6 +102,123 @@ def link_plugin(**cfg):
         return_value=DownloadSource("https://cdn.example/t", ".flac", "lossless"))
     plugin._send_aiocqhttp_download_file = AsyncMock(return_value=True)
     return plugin
+
+
+def mock_redirect(plugin, location, status=302):
+    session = Mock()
+    session.get.return_value = AsyncMock()
+    session.get.return_value.__aenter__.return_value = SimpleNamespace(
+        status=status, headers={"Location": location} if location else {},
+    )
+    plugin.music._get_session = AsyncMock(return_value=session)
+    return session
+
+
+def test_short_share_resolves_once_without_forwarding_credentials():
+    async def run():
+        plugin = link_plugin(nodejs_cookie="test-only")
+        session = mock_redirect(plugin, "https://y.music.163.com/m/song?id=2035320743")
+        plugin.music.get_song_url = AsyncMock(return_value="")
+        event = card_event(SHORT_SHARE)
+        await plugin.on_music_card(event)
+        await plugin.on_music_card(event)
+        while plugin._background_tasks:
+            await asyncio.gather(*plugin._background_tasks)
+        session.get.assert_called_once()
+        assert session.get.call_args.args == ("https://163cn.tv/bocynyJy",)
+        kwargs = session.get.call_args.kwargs
+        assert kwargs["allow_redirects"] is False
+        assert kwargs["timeout"].total > 0
+        assert "Cookie" not in (kwargs.get("headers") or {})
+        plugin.music.get_download_source.assert_awaited_once_with(2035320743, "lossless")
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("short", [True, False])
+def test_program_share_uses_main_song_for_delivery(short):
+    async def run():
+        plugin = link_plugin(nodejs_base_url="https://api.example")
+        if short:
+            mock_redirect(plugin, "https://music.163.com/#/program?id=2499993683")
+        plugin.music._get_json = AsyncMock(return_value={"code": 200, "program": {
+            "id": 2499993683, "name": "中华台北奥委会会歌", "dj": {"nickname": "主播"},
+            "mainSong": {"id": 1930053444},
+        }})
+        plugin.music.get_song_url = AsyncMock(return_value="")
+        text = r"https\://163cn.tv/programTest" if short else PROGRAM_SHARE
+        await plugin.on_music_card(card_event(text))
+        while plugin._background_tasks:
+            await asyncio.gather(*plugin._background_tasks)
+        plugin.music._get_json.assert_awaited_once_with(
+            "https://api.example/dj/program/detail", params={"id": 2499993683},
+        )
+        plugin.music.get_download_source.assert_awaited_once_with(1930053444, "lossless")
+        plugin.music.get_song_url.assert_awaited_once_with(1930053444, allow_preview=False)
+        filename = plugin._send_aiocqhttp_download_file.await_args.args[1]
+        assert filename == "中华台北奥委会会歌-主播.flac"
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("location,status", [
+    ("https://evil.example/?url=https://music.163.com/song?id=1", 302),
+    ("https://music.163.com/playlist?id=1", 302),
+    ("https://163cn.tv/anotherCode", 302),
+    ("https://music.163.com/song?id=1", 200),
+    (None, 302), (None, None),
+])
+def test_unresolved_short_link_does_not_trigger_download(location, status):
+    async def run():
+        plugin = link_plugin()
+        session = mock_redirect(plugin, location, status)
+        if status is None:
+            session.get.side_effect = asyncio.TimeoutError
+        event = card_event(SHORT_SHARE)
+        await plugin.on_music_card(event)
+        await asyncio.gather(*plugin._background_tasks)
+        session.get.assert_called_once()
+        plugin.music.get_download_source.assert_not_awaited()
+        assert not event.sent
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("data", [
+    None, {"code": 200, "program": []},
+    {"code": 404, "program": {"mainSongId": 123}},
+    {"code": 200, "program": {"id": 42, "mainSong": {"id": 123}}},
+    {"code": 200, "program": {"mainSong": {"id": True}, "mainSongId": "invalid"}},
+])
+def test_invalid_program_never_falls_back_to_program_or_dj_id(data):
+    async def run():
+        plugin = link_plugin()
+        plugin.music._get_json = AsyncMock(return_value=data)
+        await plugin.on_music_card(card_event(PROGRAM_SHARE))
+        await asyncio.gather(*plugin._background_tasks)
+        plugin.music.get_download_source.assert_not_awaited()
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_program_accepts_main_song_id_without_track_metadata():
+    async def run():
+        plugin = link_plugin(nodejs_base_url="https://api.example")
+        plugin.music._get_json = AsyncMock(return_value={
+            "code": 200, "program": {"mainSongId": "1930053444", "dj": []},
+        })
+        link = parse_music_link(SHORT_SHARE + " " + PROGRAM_SHARE)
+        assert link["program_id"] == 2499993683
+        song = await plugin.music.resolve_music_link(link)
+        assert song["id"] == 1930053444
+        assert song["name"] == "网易云音乐"
+        await plugin.terminate()
+
+    asyncio.run(run())
 
 
 def test_link_downloads_lossless_once_in_groups_only():
@@ -232,7 +359,10 @@ def test_link_switch_is_independent_of_card_switch():
     async def run():
         plugin = link_plugin(auto_download_music_link=False)
         await plugin.on_music_card(card_event(URL))
+        await plugin.on_music_card(card_event(SHORT_SHARE))
+        await plugin.on_music_card(card_event(PROGRAM_SHARE))
         assert not plugin._background_tasks
+        await plugin.terminate()
         plugin = link_plugin(auto_download_music_card=False)
         await plugin.on_music_card(card_event(URL))
         await asyncio.gather(*plugin._background_tasks)

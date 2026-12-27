@@ -85,7 +85,7 @@ class LibraryUploadSession:
     processed_message_ids: set[str] = field(default_factory=set)
 
 
-@register("music_pro", "一只小白", "点歌插件Pro", "v1.12.1")
+@register("music_pro", "一只小白", "点歌插件Pro", "v1.12.2")
 class MusicPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1389,6 +1389,10 @@ class MusicPlugin(Star):
 
     async def _upload_card_song(self, event: AstrMessageEvent, song: dict) -> None:
         async with self._card_slots:
+            if song.get("source") == "link":
+                song = await self.music.resolve_music_link(song)
+                if not song:
+                    return
             source = await self.music.get_download_source(song["id"], "lossless")
             if not source:
                 await event.send(event.plain_result("未获取到完整音源，已跳过下载。"))

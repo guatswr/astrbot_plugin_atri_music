@@ -9,6 +9,7 @@ import aiohttp
 from astrbot.api import logger
 
 from .lyrics import Lyrics, parse_lyrics
+from .music_card import music_id, parse_music_url
 from .song_info import SongInfo, lyric_types, parse_song_info
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=4)
@@ -138,6 +139,60 @@ class MusicAPI:
         if not self._session or self._session.closed:
             self._session = aiohttp.ClientSession()
         return self._session
+
+    async def _expand_short_link(self, code: str) -> dict | None:
+        """Read only the first redirect, never request its destination."""
+        session = await self._get_session()
+        try:
+            async with session.get(
+                f"https://163cn.tv/{code}",
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=5, connect=3),
+            ) as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    return parse_music_url(response.headers.get("Location"))
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+            logger.debug(f"网易云短链解析失败: {type(error).__name__}")
+        return None
+
+    async def resolve_music_link(self, link: dict) -> dict | None:
+        """Resolve a share to a track, keeping program and song IDs distinct."""
+        if "short_code" in link:
+            link = await self._expand_short_link(link["short_code"])
+            if not link:
+                return None
+        if "program_id" not in link:
+            return link
+
+        program_id = link["program_id"]
+        data = await self._get_json(
+            self._api_url("dj/program/detail"), params={"id": program_id}
+        )
+        if not isinstance(data, dict) or data.get("code") != 200:
+            return None
+        program = data.get("program")
+        if not isinstance(program, dict):
+            return None
+        if "id" in program and music_id(program["id"]) != program_id:
+            return None
+        track = program.get("mainSong")
+        track = track if isinstance(track, dict) else {}
+        song_id = music_id(track.get("id")) or music_id(program.get("mainSongId"))
+        if not song_id:
+            return None
+        dj = program.get("dj")
+        artist = dj.get("nickname") if isinstance(dj, dict) else None
+        title = program.get("name")
+        if not isinstance(title, str) or not title.strip():
+            title = track.get("name")
+        title = title.strip() if isinstance(title, str) else ""
+        artist = artist.strip() if isinstance(artist, str) else ""
+        return {
+            "id": song_id,
+            "name": title or "网易云音乐",
+            "artist": artist or str(song_id),
+            "source": "link",
+        }
 
     async def playlist_ids(self, playlist_id: int) -> list[int]:
         """Use trackIds because tracks may contain only the first page."""
