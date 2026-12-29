@@ -151,7 +151,9 @@ class SourceRegistry:
         """Preserve the built-in concurrent lookup and never reroute an unknown ID."""
         key = song.get("source", "netease")
         if key == CLOUD:
-            async with prepare_media(api, int(song["id"]), quality, allow_preview=False) as pair:
+            async with prepare_media(
+                api, int(song["id"]), quality, allow_preview=False, cloud=True
+            ) as pair:
                 yield pair
             return
         if key in ("netease", "link"):

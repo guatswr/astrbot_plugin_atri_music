@@ -371,13 +371,154 @@ def test_library_voice_cache_is_generated_once(tmp_path):
     asyncio.run(scenario())
 
 
-def test_direct_voice_failure_falls_back_to_compatible_send():
+def test_direct_voice_failure_falls_back_to_transcoded_base64():
+    class FakeProcess:
+        returncode = 0
+
+        def __init__(self, output_path):
+            self.output_path = Path(output_path)
+
+        async def communicate(self):
+            self.output_path.write_bytes(b"compact-mp3")
+            return b"", b""
+
     async def scenario():
         plugin = object.__new__(MusicPlugin)
         plugin._is_aiocqhttp_event = lambda event: True
+
+        async def download(url, target, max_bytes=None):
+            assert max_bytes == 50 * 1024 * 1024
+            Path(target).write_bytes(b"RIFF\x00\x00\x00\x00WAVEraw-audio")
+            return True
+
+        plugin.music = SimpleNamespace(download_audio=AsyncMock(side_effect=download))
         event = FakeEvent()
-        call_action = AsyncMock(side_effect=RuntimeError("unsupported URL"))
+        call_action = AsyncMock(side_effect=[
+            RuntimeError("No decodable audio stream: Decoder not found"),
+            {"status": "ok", "retcode": 0},
+        ])
         event.bot = SimpleNamespace(api=SimpleNamespace(call_action=call_action))
+        song = {"name": "Song", "artist": "Artist"}
+
+        async def create_process(*args, **kwargs):
+            return FakeProcess(args[-1])
+
+        with patch("asyncio.create_subprocess_exec", side_effect=create_process):
+            result = await plugin._send_voice(
+                event,
+                song,
+                "https://music.example/song.wav",
+            )
+
+        assert result is True
+        assert event.sent == []
+        assert call_action.await_count == 2
+        fallback_payload = call_action.await_args_list[1].kwargs["message"]
+        assert fallback_payload[1] == {
+            "type": "record",
+            "data": {"file": "base64://Y29tcGFjdC1tcDM="},
+        }
+
+    asyncio.run(scenario())
+
+
+def test_direct_voice_failure_aborts_without_unbounded_record_from_url():
+    from astrbot_plugin_atri_music.core.music_api import DownloadTooLargeError
+
+    class FailedProcess:
+        returncode = 1
+
+        async def communicate(self):
+            return b"", b"Invalid data found when processing input"
+
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._is_aiocqhttp_event = lambda event: True
+        song = {"name": "Song", "artist": "Artist"}
+
+        # 1. Oversized remote audio aborts cleanly without sending base64.
+        event = FakeEvent()
+        call_action = AsyncMock(side_effect=RuntimeError("ActionFailed"))
+        event.bot = SimpleNamespace(api=SimpleNamespace(call_action=call_action))
+        plugin.music = SimpleNamespace(
+            download_audio=AsyncMock(side_effect=DownloadTooLargeError())
+        )
+        assert await plugin._send_voice(event, song, "https://music.example/huge.flac") is False
+        assert event.sent == []
+        assert call_action.await_count == 1
+
+        # 2. Encrypted .ncm payload is rejected before invoking ffmpeg.
+        async def download_ncm(url, target, max_bytes=None):
+            Path(target).write_bytes(b"CTENFDAMencrypted")
+            return True
+
+        plugin.music = SimpleNamespace(download_audio=AsyncMock(side_effect=download_ncm))
+        with patch("asyncio.create_subprocess_exec") as create_proc:
+            assert await plugin._send_voice(event, song, "https://music.example/a.ncm") is False
+            create_proc.assert_not_called()
+        assert event.sent == []
+
+        # 3. ffmpeg decode failure aborts cleanly without Record.fromURL fallback.
+        async def download_bad(url, target, max_bytes=None):
+            Path(target).write_bytes(b"\x00\x01\x02\x03not-audio-bytes")
+            return True
+
+        plugin.music = SimpleNamespace(download_audio=AsyncMock(side_effect=download_bad))
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=FailedProcess())):
+            assert await plugin._send_voice(event, song, "https://music.example/bad.bin") is False
+        assert event.sent == []
+
+        # 4. Missing ffmpeg allows small MP3 only and rejects non-MP3 audio.
+        async def download_mp3(url, target, max_bytes=None):
+            Path(target).write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00mp3")
+            return True
+
+        event2 = FakeEvent()
+        call_action2 = AsyncMock(side_effect=[
+            RuntimeError("ActionFailed"),
+            {"status": "ok", "retcode": 0},
+        ])
+        event2.bot = SimpleNamespace(api=SimpleNamespace(call_action=call_action2))
+        plugin.music = SimpleNamespace(download_audio=AsyncMock(side_effect=download_mp3))
+        with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError()):
+            assert await plugin._send_voice(event2, song, "https://music.example/small.mp3") is True
+        assert call_action2.await_count == 2
+        assert event2.sent == []
+
+        plugin.music = SimpleNamespace(download_audio=AsyncMock(side_effect=download_bad))
+        with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError()):
+            assert await plugin._send_voice(event, song, "https://music.example/raw.flac") is False
+        assert event.sent == []
+
+    asyncio.run(scenario())
+
+
+def test_local_voice_rejects_oversized_base64_payload(tmp_path):
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._is_aiocqhttp_event = lambda event: True
+        plugin._send_aiocqhttp_message = AsyncMock()
+        oversized = tmp_path / "huge.flac"
+        oversized.write_bytes(b"x" * 16)
+        plugin._prepare_library_voice = AsyncMock(return_value=str(oversized))
+        event = FakeEvent()
+        song = {"id": "local:1", "name": "Song", "artist": "Artist"}
+
+        with patch("astrbot_plugin_atri_music.core.transport.MAX_BASE64_VOICE_SIZE", 8):
+            result = await plugin._send_voice(event, song, str(oversized))
+
+        assert result is False
+        plugin._send_aiocqhttp_message.assert_not_awaited()
+        assert event.sent == []
+
+    asyncio.run(scenario())
+
+
+def test_non_aiocqhttp_remote_voice_uses_compatible_record():
+    async def scenario():
+        plugin = object.__new__(MusicPlugin)
+        plugin._is_aiocqhttp_event = lambda event: False
+        event = FakeEvent()
         song = {"name": "Song", "artist": "Artist"}
 
         result = await plugin._send_voice(

@@ -416,3 +416,128 @@ def test_download_audio_rejects_declared_oversized_file(tmp_path):
         assert not target.exists()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("header,expected", [
+    (b"RIFF\x24\x00\x00\x00WAVE", "wav"),
+    (b"MAC \x90\x0f\x00\x00\x00\x00\x00\x00", "ape"),
+    (b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa", "wma"),
+    (b"\xff\xfa\x90\x00" + bytes(8), "mp3"),
+])
+def test_probe_format_detects_additional_audio_headers(header, expected):
+    client = MusicAPI("https://music.example", cookie="secret")
+    response = SimpleNamespace(
+        status=206,
+        content=SimpleNamespace(readexactly=AsyncMock(return_value=header)),
+    )
+    context = AsyncMock()
+    context.__aenter__.return_value = response
+    session = Mock()
+    session.get.return_value = context
+    client._get_session = AsyncMock(return_value=session)
+
+    assert asyncio.run(client._probe_format("https://cdn.example/track")) == expected
+    assert "Cookie" not in session.get.call_args.kwargs["headers"]
+
+
+def test_probe_format_follows_safe_redirect_and_rejects_bad_targets():
+    async def run():
+        client = MusicAPI("https://music.example", cookie="secret")
+        redirect = SimpleNamespace(
+            status=302,
+            headers={"Location": "/real/track.wav"},
+            content=SimpleNamespace(readexactly=AsyncMock()),
+        )
+        ok = SimpleNamespace(
+            status=206,
+            headers={},
+            content=SimpleNamespace(
+                readexactly=AsyncMock(return_value=b"RIFF\x00\x00\x00\x00WAVE")
+            ),
+        )
+        contexts = []
+        for resp in (redirect, ok):
+            ctx = AsyncMock()
+            ctx.__aenter__.return_value = resp
+            contexts.append(ctx)
+        session = Mock()
+        session.get.side_effect = contexts
+        client._get_session = AsyncMock(return_value=session)
+
+        assert await client._probe_format("https://cdn.example/jump?token=abc") == "wav"
+        assert session.get.call_args_list[1].args[0] == "https://cdn.example/real/track.wav"
+        for call in session.get.call_args_list:
+            assert call.kwargs["allow_redirects"] is False
+            assert "Cookie" not in call.kwargs["headers"]
+
+        bad_redirect = SimpleNamespace(
+            status=302,
+            headers={"Location": "file:///etc/passwd"},
+            content=SimpleNamespace(readexactly=AsyncMock()),
+        )
+        bad_ctx = AsyncMock()
+        bad_ctx.__aenter__.return_value = bad_redirect
+        session.get.side_effect = None
+        session.get.return_value = bad_ctx
+        assert await client._probe_format("https://cdn.example/bad") is None
+
+        loop_redirect = SimpleNamespace(
+            status=302,
+            headers={"Location": "https://cdn.example/loop"},
+            content=SimpleNamespace(readexactly=AsyncMock()),
+        )
+        loop_ctx = AsyncMock()
+        loop_ctx.__aenter__.return_value = loop_redirect
+        session.get.return_value = loop_ctx
+        assert await client._probe_format("https://cdn.example/loop") is None
+
+    asyncio.run(run())
+
+
+def test_probe_format_logs_sanitized_reason_for_ncm_and_http_error(monkeypatch):
+    async def run():
+        client = MusicAPI("https://music.example", cookie="secret")
+        logs = []
+        monkeypatch.setattr("core.music_api.logger.info", logs.append)
+
+        ncm = SimpleNamespace(
+            status=206,
+            content=SimpleNamespace(readexactly=AsyncMock(return_value=b"CTENFDAM1234")),
+        )
+        http_err = SimpleNamespace(
+            status=403,
+            content=SimpleNamespace(readexactly=AsyncMock()),
+        )
+        contexts = []
+        for resp in (ncm, http_err):
+            ctx = AsyncMock()
+            ctx.__aenter__.return_value = resp
+            contexts.append(ctx)
+        session = Mock()
+        session.get.side_effect = contexts
+        client._get_session = AsyncMock(return_value=session)
+
+        assert await client._probe_format("https://cdn.example/private?token=secret") is None
+        assert await client._probe_format("https://cdn.example/denied?token=secret") is None
+        assert any("ncm" in entry for entry in logs)
+        assert any("HTTP 403" in entry for entry in logs)
+        assert all("secret" not in entry for entry in logs)
+
+    asyncio.run(run())
+
+
+def test_cloud_download_source_accepts_wav_and_mismatched_lossless_level():
+    client = MusicAPI("https://music.example", cookie="test-only")
+    wav_url = "https://cdn.example/cloud_track.wav"
+    song = {
+        "id": 1898237323, "code": 200, "level": "exhigh", "br": 1411000,
+        "type": "wav", "encodeType": "mp3", "size": 42000000,
+        "freeTrialInfo": None, "url": wav_url,
+    }
+    client._get_json = AsyncMock(return_value={"code": 200, "data": [song]})
+    client._probe_format = AsyncMock(return_value="wav")
+
+    assert asyncio.run(client.get_download_source(1898237323, "lossless", cloud=False)) is None
+    assert asyncio.run(client.get_download_source(1898237323, "lossless", cloud=True)) == (
+        DownloadSource(wav_url, ".wav", "exhigh", 42000000)
+    )

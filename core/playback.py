@@ -309,13 +309,16 @@ class Playback:
             )
             source = await file_task if group else None
 
+        reason = ""
+        if group and not source:
+            reason = "云盘格式核验未通过" if source_key == CLOUD else "无完整音源"
         await self._record_delivery(
             event, kind, song, *result, quality=source.quality if source else "",
-            reason="无完整音源" if group and not source else "",
+            reason=reason,
         )
         link = f"{song['name']} - {song['artist']}\n{audio}"
         if source_key == CLOUD:
-            link = "云盘语音发送失败，请稍后重试。"
+            link = "云盘语音发送失败，请检查云盘原文件格式或稍后重试。"
         if ai:
             reply = f"亚托莉已经为你播放{title}啦！" if result.voice else link
             return PlaybackResult(result.delivered, reply)
@@ -329,7 +332,12 @@ class Playback:
             elif not result.voice:
                 await event.send(event.plain_result(link))
             elif group and not source:
-                await event.send(event.plain_result("未获取到完整音源，已跳过文件发送。"))
+                notice = (
+                    "云盘原文件格式未通过核验，已跳过群文件发送。"
+                    if source_key == CLOUD
+                    else "未获取到完整音源，已跳过文件发送。"
+                )
+                await event.send(event.plain_result(notice))
         except Exception as error:
             logger.warning(f"发送点歌回退消息失败: {type(error).__name__}")
         if group and result.delivered and source_key == "netease":

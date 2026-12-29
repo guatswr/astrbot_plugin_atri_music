@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 from astrbot.api import logger
@@ -30,6 +30,10 @@ AUDIO_QUALITY_BITRATES = {
 
 
 DOWNLOAD_LEVELS = ("hires", "lossless", "exhigh", "higher", "standard")
+MAX_PROBE_REDIRECTS = 3
+LOSSLESS_FORMATS = ("flac", "wav", "ape")
+LOSSY_FORMATS = ("mp3", "aac", "m4a", "ogg", "wma")
+PROBE_SUFFIXES = tuple(f".{fmt}" for fmt in (*LOSSLESS_FORMATS, *LOSSY_FORMATS))
 SourceRequests = dict[tuple[str, int, str], asyncio.Task]
 
 
@@ -442,27 +446,20 @@ class MusicAPI:
                 continue
             yield song
 
-    async def _probe_format(self, url: str) -> str | None:
-        """Read only the file signature, without API credentials or redirects."""
-        session = await self._get_session()
-        try:
-            async with session.get(
-                url,
-                headers={"Range": "bytes=0-11", "Accept-Encoding": "identity"},
-                allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=5),
-            ) as response:
-                if response.status not in (200, 206):
-                    return None
-                header = await response.content.readexactly(12)
-        except (
-            aiohttp.ClientError, asyncio.TimeoutError,
-            asyncio.IncompleteReadError, ValueError,
-        ):
+    @staticmethod
+    def _detect_audio_header(header: bytes) -> str | None:
+        if len(header) < 12:
             return None
         if header.startswith(b"fLaC"):
             return "flac"
-        if header.startswith(b"ID3") or header[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xe3"):
+        if header[:4] == b"RIFF" and header[8:12] == b"WAVE":
+            return "wav"
+        if header.startswith(b"MAC "):
+            return "ape"
+        if header.startswith(b"ID3") or header[:2] in (
+            b"\xff\xfb", b"\xff\xf3", b"\xff\xe3",
+            b"\xff\xfa", b"\xff\xf2", b"\xff\xe2",
+        ):
             return "mp3"
         if header.startswith(b"OggS"):
             return "ogg"
@@ -470,11 +467,64 @@ class MusicAPI:
             return "m4a"
         if header[:2] in (b"\xff\xf1", b"\xff\xf9"):
             return "aac"
+        if header[:12] == b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa":
+            return "wma"
+        return None
+
+    async def _probe_format(self, url: str) -> str | None:
+        """Read only the file signature, without API credentials."""
+        session = await self._get_session()
+        current_url = url
+        header = b""
+        for _ in range(MAX_PROBE_REDIRECTS + 1):
+            try:
+                async with session.get(
+                    current_url,
+                    headers={"Range": "bytes=0-11", "Accept-Encoding": "identity"},
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=5),
+                ) as response:
+                    status = response.status
+                    if status in (301, 302, 303, 307, 308):
+                        headers = getattr(response, "headers", None) or {}
+                        location = headers.get("Location") or headers.get("location")
+                        if not isinstance(location, str) or not location.strip():
+                            logger.info(f"格式探测未确认: HTTP {status} 缺少跳转地址")
+                            return None
+                        next_url = urljoin(current_url, location.strip())
+                        if not self._is_http_url(next_url):
+                            logger.info(f"格式探测未确认: HTTP {status} 跳转协议无效")
+                            return None
+                        current_url = next_url
+                        continue
+                    if status not in (200, 206):
+                        logger.info(f"格式探测未确认: HTTP {status}")
+                        return None
+                    header = await response.content.readexactly(12)
+                    break
+            except (
+                aiohttp.ClientError, asyncio.TimeoutError,
+                asyncio.IncompleteReadError, ValueError,
+            ) as error:
+                logger.info(f"格式探测未确认: {type(error).__name__}")
+                return None
+        else:
+            logger.info("格式探测未确认: 重定向次数过多")
+            return None
+
+        detected = self._detect_audio_header(header)
+        if detected:
+            return detected
+        if header.startswith(b"CTENFDAM"):
+            logger.info("格式探测未确认: 检测到加密音频容器(ncm)")
+        else:
+            logger.info(f"格式探测未确认: 未知文件头({header[:8].hex()})")
         return None
 
     async def get_download_source(
         self, song_id: int, quality: str = DEFAULT_DOWNLOAD_QUALITY,
         *, lossless_only: bool = False, shared_requests: SourceRequests | None = None,
+        cloud: bool = False,
     ) -> DownloadSource | None:
         """Compare complete sources, including silent downgrades from either API."""
         best = None
@@ -492,11 +542,12 @@ class MusicAPI:
                     for key in ("type", "encodeType")
                     if song.get(key)
                 }
-                if suffix in (".flac", ".mp3", ".aac", ".m4a", ".ogg", ".wav"):
+                if suffix in PROBE_SUFFIXES:
                     formats.add(suffix[1:])
                 # Real FLAC responses sometimes carry encodeType=mp3.
                 if len(formats) != 1 or (
-                    level in ("lossless", "hires") and "flac" not in formats
+                    level in ("lossless", "hires")
+                    and not formats.intersection(LOSSLESS_FORMATS)
                 ):
                     if url not in probes:
                         probes[url] = await self._probe_format(url)
@@ -509,9 +560,14 @@ class MusicAPI:
                 size = song.get("size")
                 if type(size) is not int or size <= 0:
                     size = None
-                if fmt == "flac" and level in (None, "lossless", "hires"):
-                    return DownloadSource(url, ".flac", level or "lossless", size)
-                if lossless_only or fmt not in ("mp3", "aac", "m4a", "ogg"):
+                if fmt in LOSSLESS_FORMATS and (
+                    level in (None, "lossless", "hires") or cloud
+                ):
+                    resolved_level = (
+                        level if level in DOWNLOAD_LEVELS else "lossless"
+                    )
+                    return DownloadSource(url, "." + fmt, resolved_level, size)
+                if lossless_only or fmt not in LOSSY_FORMATS:
                     continue
                 rate = song.get("br")
                 if type(rate) is not int or not 0 < rate <= 320000:
@@ -686,7 +742,8 @@ class MusicAPI:
 
 @asynccontextmanager
 async def prepare_media(
-    api: MusicAPI, song_id: int, file_quality: str | None, *, allow_preview: bool = True,
+    api: MusicAPI, song_id: int, file_quality: str | None, *,
+    allow_preview: bool = True, cloud: bool = False,
 ) -> AsyncIterator[tuple[str, asyncio.Task[DownloadSource | None]]]:
     """Yield a playable URL and a pending file lookup owned by this delivery."""
     shared = {"shared_requests": {}} if file_quality and file_quality == api.audio_quality else {}
@@ -695,7 +752,8 @@ async def prepare_media(
         if not file_quality:
             return None
         try:
-            return await api.get_download_source(song_id, file_quality, **shared)
+            kwargs = {**shared, **({"cloud": True} if cloud else {})}
+            return await api.get_download_source(song_id, file_quality, **kwargs)
         except Exception as error:
             logger.warning(f"获取文件音源失败: {type(error).__name__}")
             return None

@@ -13,13 +13,15 @@ from astrbot.api import logger
 from astrbot.api.message_components import File, Plain
 from astrbot.core.message.components import Record
 
-from .music_api import DOWNLOAD_LEVELS, DownloadSource, MusicAPI
+from .music_api import DOWNLOAD_LEVELS, DownloadSource, DownloadTooLargeError, MusicAPI
 from .local_library import ALLOWED_AUDIO_EXTENSIONS
 from .daily import GroupTarget
 from .state import (
     DIRECT_MP3_SIZE_LIMIT,
     LIBRARY_VOICE_TRANSCODE_TIMEOUT,
+    MAX_BASE64_VOICE_SIZE,
     QUALITY_DISPLAY_NAMES,
+    REMOTE_VOICE_DOWNLOAD_LIMIT,
     VOICE_LOADING_ESTIMATES,
 )
 
@@ -129,6 +131,50 @@ class MessageTransport:
         with Path(path).open("rb") as audio_file:
             return base64.b64encode(audio_file.read()).decode("ascii")
 
+    @staticmethod
+    async def _transcode_voice_mp3(
+        source: Path,
+        target: Path,
+        timeout: int = LIBRARY_VOICE_TRANSCODE_TIMEOUT,
+    ) -> None:
+        """Transcode audio into a compact mono 64 kbps MP3 for QQ voice delivery."""
+        process = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(source),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-b:a",
+                "64k",
+                "-f",
+                "mp3",
+                str(target),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=timeout,
+            )
+            if process.returncode != 0:
+                detail = stderr.decode("utf-8", errors="replace")[-500:]
+                raise RuntimeError(
+                    f"ffmpeg exited with {process.returncode}: {detail}"
+                )
+            if not target.is_file() or target.stat().st_size <= 0:
+                raise RuntimeError("ffmpeg did not create a voice file")
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            if process and process.returncode is None:
+                process.kill()
+                await process.communicate()
+            raise
+
     async def _prepare_library_voice(self, song: dict, audio: str) -> str:
         """Create and reuse a compact MP3 rendition for QQ voice delivery."""
         source = Path(audio).resolve(strict=True)
@@ -153,48 +199,11 @@ class MessageTransport:
 
             temporary_path = cache_path.with_suffix(".mp3.part")
             temporary_path.unlink(missing_ok=True)
-            process = None
             try:
-                process = await asyncio.create_subprocess_exec(
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    str(source),
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "24000",
-                    "-b:a",
-                    "64k",
-                    "-f",
-                    "mp3",
-                    str(temporary_path),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                _, stderr = await asyncio.wait_for(
-                    process.communicate(),
-                    timeout=LIBRARY_VOICE_TRANSCODE_TIMEOUT,
-                )
-                if process.returncode != 0:
-                    detail = stderr.decode("utf-8", errors="replace")[-500:]
-                    raise RuntimeError(
-                        f"ffmpeg exited with {process.returncode}: {detail}"
-                    )
-                if not temporary_path.is_file() or temporary_path.stat().st_size <= 0:
-                    raise RuntimeError("ffmpeg did not create a voice cache file")
+                await self._transcode_voice_mp3(source, temporary_path)
                 temporary_path.replace(cache_path)
                 return str(cache_path)
-            except asyncio.CancelledError:
-                if process and process.returncode is None:
-                    process.kill()
-                    await process.communicate()
-                raise
             except asyncio.TimeoutError:
-                if process and process.returncode is None:
-                    process.kill()
-                    await process.communicate()
                 logger.warning(
                     f"曲库语音转码超过 {LIBRARY_VOICE_TRANSCODE_TIMEOUT} 秒，"
                     "将使用原文件"
@@ -212,6 +221,8 @@ class MessageTransport:
         audio: str,
     ) -> None:
         prepared_audio = await self._prepare_library_voice(song, audio)
+        if Path(prepared_audio).stat().st_size > MAX_BASE64_VOICE_SIZE:
+            raise ValueError("语音文件超过 Base64 发送上限")
         encoded_audio = await asyncio.to_thread(
             self._encode_file_base64,
             prepared_audio,
@@ -234,6 +245,86 @@ class MessageTransport:
             ],
         )
 
+    async def _send_remote_voice_fallback_aiocqhttp(
+        self,
+        event: AstrMessageEvent,
+        song: dict,
+        audio: str,
+    ) -> bool:
+        """Download and transcode remote audio into a bounded compact MP3 Base64 payload."""
+        music = getattr(self, "music", None)
+        if not music or not hasattr(music, "download_audio"):
+            logger.warning("缺少音频下载客户端，跳过语音 Base64 回退")
+            return False
+
+        title = f"亚托莉为你播放：{song['name']} - {song['artist']}"
+        with tempfile.TemporaryDirectory(prefix="atri_voice_") as temp_dir:
+            root = Path(temp_dir)
+            raw_path = root / "source.audio"
+            try:
+                downloaded = await music.download_audio(
+                    audio,
+                    raw_path,
+                    max_bytes=REMOTE_VOICE_DOWNLOAD_LIMIT,
+                )
+            except DownloadTooLargeError:
+                logger.warning("远程语音文件过大，已跳过 Base64 回退以避免断开 WebSocket")
+                return False
+            if not downloaded or not raw_path.is_file():
+                logger.warning("远程语音下载失败，已中止 Base64 回退")
+                return False
+
+            with raw_path.open("rb") as audio_file:
+                header = audio_file.read(12)
+            if header.startswith(b"CTENFDAM"):
+                logger.warning("远程语音为加密音频格式(ncm)，无法转码发送")
+                return False
+
+            mp3_path = root / "voice.mp3"
+            try:
+                await self._transcode_voice_mp3(raw_path, mp3_path)
+                send_path = mp3_path
+            except FileNotFoundError:
+                detected = MusicAPI._detect_audio_header(header)
+                raw_size = raw_path.stat().st_size
+                if detected in ("mp3", "ogg") and raw_size <= MAX_BASE64_VOICE_SIZE:
+                    send_path = raw_path
+                else:
+                    logger.warning(
+                        "未安装 ffmpeg 且远程语音不适合直接 Base64 发送，已中止回退"
+                    )
+                    return False
+            except asyncio.TimeoutError:
+                logger.warning("远程语音转码超时，已中止 Base64 回退")
+                return False
+            except Exception as e:
+                logger.warning(f"远程语音转码失败，已中止 Base64 回退: {type(e).__name__}")
+                return False
+
+            if send_path.stat().st_size > MAX_BASE64_VOICE_SIZE:
+                logger.warning("转码后的语音文件仍超过 Base64 发送上限，已跳过发送")
+                return False
+
+            try:
+                encoded_audio = await asyncio.to_thread(
+                    self._encode_file_base64,
+                    send_path,
+                )
+                await self._send_aiocqhttp_message(
+                    event,
+                    [
+                        {"type": "text", "data": {"text": title}},
+                        {
+                            "type": "record",
+                            "data": {"file": f"base64://{encoded_audio}"},
+                        },
+                    ],
+                )
+                return True
+            except Exception as e:
+                logger.warning(f"远程语音 Base64 发送失败: {type(e).__name__}")
+                return False
+
     async def _send_voice(self, event: AstrMessageEvent, song: dict, audio: str) -> bool:
         title = f"亚托莉为你播放：{song['name']} - {song['artist']}"
         is_remote_audio = MusicAPI._is_http_url(audio)
@@ -250,7 +341,10 @@ class MessageTransport:
                 )
                 return True
             except Exception as e:
-                logger.warning(f"语音直链发送失败，将尝试 Base64 兼容路径: {type(e).__name__}")
+                logger.warning(
+                    f"语音直链发送失败，将尝试本地转码 Base64 回退: {type(e).__name__}"
+                )
+            return await self._send_remote_voice_fallback_aiocqhttp(event, song, audio)
 
         if self._is_aiocqhttp_event(event) and not is_remote_audio:
             try:

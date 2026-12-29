@@ -211,3 +211,53 @@ def test_shutdown_drains_refresh(tmp_path):
         assert stopped.is_set()
 
     asyncio.run(run())
+
+
+def test_cloud_wav_delivery_and_unverified_format_reason(tmp_path):
+    async def run():
+        plugin = configured(tmp_path)
+        wav_url = "https://cdn.example/private.wav"
+        plugin.music._get_json = AsyncMock(side_effect=[
+            PAGE,
+            {"code": 200, "data": [{
+                "id": 7, "code": 200, "level": "exhigh", "br": 1411000,
+                "type": "wav", "encodeType": "mp3", "size": 30000000,
+                "freeTrialInfo": None, "url": wav_url,
+            }]},
+        ])
+        plugin.music._probe_format = AsyncMock(return_value="wav")
+        assert not await command(plugin, event("/点歌 云盘 Demo"))
+        e1 = event("1")
+        await plugin.on_selection(e1)
+        plugin._send_aiocqhttp_download_file.assert_awaited_once_with(
+            e1,
+            "Private-Artist.wav",
+            wav_url,
+            30000000,
+        )
+
+        # When every probe fails, cloud skips upload and records a clear reason.
+        plugin._send_aiocqhttp_download_file.reset_mock()
+        plugin.music._probe_format = AsyncMock(return_value=None)
+        plugin.music._get_json = AsyncMock(return_value={
+            "code": 200, "data": [{
+                "id": 7, "code": 200, "level": "lossless",
+                "type": "flac", "encodeType": "mp3",
+                "freeTrialInfo": None, "url": "https://cdn.example/bad.ncm",
+            }],
+        })
+        plugin._send_voice = AsyncMock(return_value=True)
+        e2 = event("1")
+        assert not await command(plugin, event("/点歌 云盘 Demo"))
+        await plugin.on_selection(e2)
+        plugin._send_aiocqhttp_download_file.assert_not_awaited()
+        assert "云盘原文件格式未通过核验" in e2.sent[0]
+        rows = plugin.history._connect()
+        with rows as conn:
+            latest = conn.execute(
+                "SELECT voice, file, reason FROM deliveries ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+        assert latest == (1, 0, "云盘格式核验未通过")
+        await plugin.terminate()
+
+    asyncio.run(run())

@@ -41,7 +41,7 @@ def _data_namespace(install_dir: Path) -> str:
     return LEGACY_ID if install_dir.name == LEGACY_ID else PLUGIN_ID
 
 
-@register(PLUGIN_ID, "一只小白", "支持网易云音乐、个人云盘和本地曲库的 AstrBot 点歌插件", "v2.1.0")
+@register(PLUGIN_ID, "一只小白", "支持网易云音乐、个人云盘和本地曲库的 AstrBot 点歌插件", "v2.1.1")
 class MusicPlugin(
     MessageTransport,
     Playback,
