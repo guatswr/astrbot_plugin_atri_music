@@ -19,7 +19,7 @@ QUALITY_DISPLAY_NAMES = {
     "hires": "Hi-Res 音质",
 }
 MAX_LIBRARY_FILE_SIZE = 50 * 1024 * 1024
-REMOTE_VOICE_DOWNLOAD_LIMIT = 50 * 1024 * 1024
+REMOTE_VOICE_DOWNLOAD_LIMIT = 200 * 1024 * 1024
 MAX_BASE64_VOICE_SIZE = 8 * 1024 * 1024
 LIBRARY_METADATA_TIMEOUT = 120
 LIBRARY_FILE_TIMEOUT = 300
@@ -35,6 +35,7 @@ class PendingSelection:
     songs: list[dict]
     prompt_message_id: Any = None
     operation: str = "play"
+    query: str = ""
 
 
 @dataclass

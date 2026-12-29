@@ -30,6 +30,7 @@ def configured(tmp_path):
     plugin.music.cookie = "dummy"
     plugin.music._get_json = AsyncMock(return_value=PAGE)
     plugin.music.search = AsyncMock(return_value=[])
+    plugin.music.get_cover = AsyncMock(return_value="")
     plugin._send_aiocqhttp_message = AsyncMock(return_value=10)
     plugin._schedule_lyrics = Mock()
     return plugin
@@ -128,7 +129,7 @@ def test_mixed_selection_and_no_link_disclosure(tmp_path):
         assert plugin.music._get_json.await_args.kwargs["use_auth"]
         assert plugin.music._get_json.await_args.kwargs["params"]["id"] == 7
         plugin._send_card.assert_not_awaited()
-        plugin._send_song_info.assert_not_awaited()
+        plugin._send_song_info.assert_awaited_once()
         plugin._schedule_lyrics.assert_not_called()
         await plugin.terminate()
 
@@ -258,6 +259,129 @@ def test_cloud_wav_delivery_and_unverified_format_reason(tmp_path):
                 "SELECT voice, file, reason FROM deliveries ORDER BY rowid DESC LIMIT 1"
             ).fetchone()
         assert latest == (1, 0, "云盘格式核验未通过")
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_cloud_cleans_filename_metadata_extracts_cover_and_uses_query_filename(tmp_path):
+    async def run():
+        plugin = configured(tmp_path)
+        cover_url = "https://p3.music.126.net/demo/cover.jpg"
+        wav_url = "https://cdn.example/1898237323.wav"
+        cloud_page = {
+            "code": 200,
+            "count": 1,
+            "hasMore": False,
+            "data": [{
+                "songId": 1898237323,
+                "songName": "周杰伦 - 10.反方向的钟",
+                "artist": "",
+                "fileName": "周杰伦 - 10.反方向的钟.wav",
+                "simpleSong": {"id": 1898237323, "al": {"picUrl": cover_url}},
+            }],
+        }
+        plugin.music._get_json = AsyncMock(side_effect=[
+            cloud_page,
+            {"code": 200, "data": [{
+                "id": 1898237323, "code": 200, "level": "lossless", "br": 1411000,
+                "type": "wav", "encodeType": "mp3", "size": 68262297,
+                "freeTrialInfo": None, "url": wav_url,
+            }]},
+        ])
+        plugin.music._probe_format = AsyncMock(return_value="wav")
+        assert not await command(plugin, event("/点歌 反方向的钟"))
+        track = plugin.cloud.tracks[1898237323]
+        assert track["name"] == "反方向的钟"
+        assert track["artist"] == "周杰伦"
+        assert track["cover"] == cover_url
+
+        pick = event("1")
+        await plugin.on_selection(pick)
+        plugin._send_card.assert_not_awaited()
+        plugin._send_song_info.assert_awaited_once()
+        poster_song = plugin._send_song_info.await_args.args[1]
+        assert poster_song["name"] == "反方向的钟"
+        assert poster_song["artist"] == "周杰伦"
+        assert poster_song["cover"] == cover_url
+        plugin._send_aiocqhttp_download_file.assert_awaited_once_with(
+            pick,
+            "反方向的钟.wav",
+            wav_url,
+            68262297,
+        )
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_cloud_poster_matches_public_encyclopedia_or_falls_back_to_cloud_metadata(tmp_path):
+    from unittest.mock import patch
+    from astrbot_plugin_atri_music.core.song_info import SongInfo
+
+    async def run():
+        plugin = configured(tmp_path)
+        del plugin._send_song_info
+        cover_url = "https://p3.music.126.net/demo/cover.jpg"
+        cloud_song = {
+            "id": 1898237323,
+            "source": CLOUD,
+            "name": "反方向的钟",
+            "artist": "周杰伦",
+            "album": "范特西",
+            "cover": cover_url,
+        }
+        matched_info = SongInfo(
+            song_id=186016,
+            title="反方向的钟",
+            artist="周杰伦",
+            album="范特西",
+            cover=cover_url,
+            genre="华语流行",
+        )
+        plugin.music.get_song_info = AsyncMock(side_effect=[
+            (None, b""),
+            (matched_info, b"cover-bytes"),
+        ])
+        plugin.music.search = AsyncMock(return_value=[
+            {"id": 999999, "name": "反方向的钟 (翻唱)", "artist": "其他"},
+            {"id": 186016, "name": "反方向的钟", "artist": "周杰伦"},
+        ])
+        plugin.music.get_guide_art = AsyncMock(return_value=b"fallback-art")
+
+        with patch(
+            "astrbot_plugin_atri_music.core.song_poster.render_poster",
+            return_value=b"png-bytes",
+        ) as render:
+            await plugin._send_song_info(event("1"), dict(cloud_song))
+            assert render.call_args.args[0] == matched_info
+            assert render.call_args.args[1] == b"cover-bytes"
+        plugin.music.search.assert_awaited_once_with("反方向的钟 周杰伦", limit=5)
+        sent_msg = plugin._send_aiocqhttp_message.await_args.args[1]
+        assert sent_msg[0]["type"] == "image"
+
+        # When public search finds nothing, still render a poster from cloud metadata.
+        plugin.music.get_song_info = AsyncMock(return_value=(None, b""))
+        plugin.music.search = AsyncMock(return_value=[])
+        private_song = {
+            "id": 555666,
+            "source": CLOUD,
+            "name": "未收录原曲",
+            "artist": "未知歌手",
+            "album": "自制专辑",
+            "cover": cover_url,
+        }
+        with patch(
+            "astrbot_plugin_atri_music.core.song_poster.render_poster",
+            return_value=b"png-fallback",
+        ) as render:
+            await plugin._send_song_info(event("1"), private_song)
+            rendered_info = render.call_args.args[0]
+            assert rendered_info.song_id == 555666
+            assert rendered_info.title == "未收录原曲"
+            assert rendered_info.artist == ""
+            assert rendered_info.album == "自制专辑"
+            assert render.call_args.args[1] == b"fallback-art"
         await plugin.terminate()
 
     asyncio.run(run())

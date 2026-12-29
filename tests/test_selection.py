@@ -387,7 +387,7 @@ def test_direct_voice_failure_falls_back_to_transcoded_base64():
         plugin._is_aiocqhttp_event = lambda event: True
 
         async def download(url, target, max_bytes=None):
-            assert max_bytes == 50 * 1024 * 1024
+            assert max_bytes == 200 * 1024 * 1024
             Path(target).write_bytes(b"RIFF\x00\x00\x00\x00WAVEraw-audio")
             return True
 
@@ -586,6 +586,7 @@ def test_search_list_message_id_is_stored_for_recall():
             [dict(songs[0], source="netease")],
             101,
             operation="play",
+            query="Song",
         )
         assert event.stopped
 
@@ -599,6 +600,24 @@ def test_download_filename_uses_song_artist_and_audio_extension():
     )
 
     assert filename == "Song_A-Artist__.flac"
+
+
+def test_download_filename_matches_requested_song_name_and_omits_unknown_artist():
+    assert MusicPlugin._download_filename(
+        {"id": 1, "name": "周杰伦 - 10.反方向的钟", "artist": "未知歌手", "query": "反方向的钟"},
+        "https://music.example/audio/1.wav",
+        extension=".wav",
+    ) == "反方向的钟.wav"
+    assert MusicPlugin._download_filename(
+        {"id": 1, "name": "反方向的钟", "artist": "周杰伦", "query": "周杰伦"},
+        "https://music.example/audio/1.wav",
+        extension=".wav",
+    ) == "反方向的钟-周杰伦.wav"
+    assert MusicPlugin._download_filename(
+        {"id": 1, "name": "反方向的钟", "artist": "未知歌手"},
+        "https://music.example/audio/1.wav",
+        extension=".wav",
+    ) == "反方向的钟.wav"
 
 
 def test_play_sends_card_voice_file_and_recalls_messages():

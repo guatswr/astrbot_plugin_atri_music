@@ -65,6 +65,7 @@ class SelectionWorkflow:
         songs: list[dict],
         prompt_message_id: Any = None,
         operation: str = "play",
+        query: str = "",
     ) -> None:
         key = self._selection_key(event)
         previous = self._clear_pending_selection(key)
@@ -74,6 +75,7 @@ class SelectionWorkflow:
             songs=songs,
             prompt_message_id=prompt_message_id,
             operation=operation,
+            query=query.strip(),
         )
         self._selection_timeouts[key] = asyncio.create_task(
             self._expire_selection(key, event)
@@ -100,6 +102,7 @@ class SelectionWorkflow:
             previous = self._clear_pending_selection(self._selection_key(event))
             await self._send_song(event, song, (previous.prompt_message_id,) if previous else ())
             return None
+        query = ""
         if not arg or arg == "列表" or arg.startswith("列表 "):
             value = arg.removeprefix("列表").strip() or "1"
             if not re.fullmatch(r"[1-9][0-9]{0,5}", value):
@@ -119,7 +122,8 @@ class SelectionWorkflow:
             if not songs:
                 return "云盘中没有匹配的歌曲。"
             text = self.music.format_search_result(songs)
-        await self._show_choices(event, songs, text, "cloud")
+            query = arg
+        await self._show_choices(event, songs, text, "cloud", query=query)
 
     async def _find_songs(
         self, keyword: str, operation: str, event: AstrMessageEvent | None = None,
@@ -143,17 +147,23 @@ class SelectionWorkflow:
             return f"亚托莉没有找到与「{keyword}」相关的歌曲……"
 
         search_result = self.music.format_search_result(songs, operation=operation)
-        await self._show_choices(event, songs, search_result, operation)
+        await self._show_choices(
+            event, songs, search_result, operation,
+            query=keyword if operation == "play" else "",
+        )
 
     async def _show_choices(
         self, event: AstrMessageEvent, songs: list[dict], text: str, operation: str,
+        *, query: str = "",
     ) -> None:
         prompt_message_id = await self._send_trackable_text(event, text)
+        kwargs = {"query": query} if query else {}
         await self._set_pending_selection(
             event,
             songs,
             prompt_message_id,
             operation=operation,
+            **kwargs,
         )
         event.stop_event()
 
@@ -195,6 +205,8 @@ class SelectionWorkflow:
         else:
             logger.info(f"收到选歌序号 {idx + 1}，开始发送歌曲")
             selected_song = pending.songs[idx]
+            if pending.query:
+                selected_song = {**selected_song, "query": pending.query}
             if selected_song.get("source") == "library":
                 self._start_background_task(
                     self._send_song(

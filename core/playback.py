@@ -12,6 +12,7 @@ from astrbot.api.message_components import Plain
 from .music_api import DownloadSource
 from .lyrics import format_lyrics_message, format_lyrics_nodes
 from .music_card import music_id, parse_music_card, parse_music_link
+from .song_info import SongInfo
 from .daily import GroupTarget
 from .state import (
     LIBRARY_SEND_CONCURRENCY,
@@ -22,6 +23,76 @@ from .state import (
 
 
 class Playback:
+    async def _resolve_cloud_song_info(
+        self, song: dict
+    ) -> tuple[SongInfo | None, bytes]:
+        """Load public encyclopedia info for cloud tracks, falling back to search or cloud metadata."""
+        song_id = int(song["id"])
+        info, art = await self.music.get_song_info(song_id)
+        if info:
+            return info, art
+
+        name = str(song.get("name") or "").strip()
+        artist = str(song.get("artist") or "").strip()
+        if artist == "未知歌手":
+            artist = ""
+        if name:
+            keyword = f"{name} {artist}".strip() if artist else name
+            candidates = await self.music.search(keyword, limit=5)
+            matched_id = self._match_public_song_id(candidates, name, artist)
+            if matched_id:
+                info, art = await self.music.get_song_info(matched_id)
+                if info:
+                    if not art and song.get("cover"):
+                        art = await self.music.get_guide_art(str(song["cover"]))
+                    return info, art
+
+        if not name:
+            return None, b""
+        cover = str(song.get("cover") or "").strip()
+        art = await self.music.get_guide_art(cover) if cover else b""
+        return (
+            SongInfo(
+                song_id=song_id,
+                title=name,
+                artist=artist,
+                album=str(song.get("album") or "").strip(),
+                cover=cover,
+            ),
+            art,
+        )
+
+    @staticmethod
+    def _match_public_song_id(
+        candidates: list[dict], name: str, artist: str
+    ) -> int | None:
+        target_name = name.casefold()
+        target_artist = artist.casefold()
+        fallback_id = None
+        for item in candidates:
+            if not isinstance(item, dict):
+                continue
+            sid = music_id(item.get("id"))
+            title = str(item.get("name") or "").strip().casefold()
+            if not sid or title != target_name:
+                continue
+            if not target_artist:
+                return sid
+            cand_artists = {
+                part.strip().casefold()
+                for raw in (item.get("artist"), item.get("credits"))
+                if isinstance(raw, str)
+                for part in raw.split("/")
+                if part.strip()
+            }
+            if target_artist in cand_artists or any(
+                target_artist in cand or cand in target_artist for cand in cand_artists
+            ):
+                return sid
+            if fallback_id is None:
+                fallback_id = sid
+        return fallback_id
+
     async def _send_song_info(
         self, event: AstrMessageEvent | GroupTarget, song: dict,
         source: DownloadSource | asyncio.Task[DownloadSource | None] | None = None,
@@ -38,6 +109,8 @@ class Playback:
             if song.get("program"):
                 info = song["program"]
                 art = await self.music.get_guide_art(info.cover)
+            elif song.get("source") == CLOUD:
+                info, art = await self._resolve_cloud_song_info(song)
             else:
                 info, art = await self.music.get_song_info(int(song["id"]))
             if not info:
@@ -229,7 +302,12 @@ class Playback:
         upload = None
         if send_file:
             path = Path(stored_song["path"])
-            filename = self._download_filename(stored_song, "", extension=path.suffix.lower())
+            file_song = (
+                {**stored_song, "query": song["query"]}
+                if song.get("query")
+                else stored_song
+            )
+            filename = self._download_filename(file_song, "", extension=path.suffix.lower())
             upload = self._send_download_file(event, path, filename)
         result = await send_channels(voice(), upload)
         await self._record_delivery(event, kind, stored_song, *result)
@@ -257,6 +335,7 @@ class Playback:
         group = not ai and bool(event.get_group_id()) and not event.is_private_chat()
         kind = "AI" if ai else "点歌"
         source_key = song.get("source", "netease")
+        query = str(song.get("query") or "").strip()
         if source_key == CLOUD:
             current = None
             if self._can_cloud(event) and await self.cloud.ready():
@@ -269,6 +348,8 @@ class Playback:
                     event.stop_event()
                 return PlaybackResult(False, message)
             song = current.copy()
+            if query:
+                song["query"] = query
         title = f"《{song['name']}》- {song['artist']}"
         if source_key == "library":
             ok = await self._send_library_song(
@@ -293,6 +374,8 @@ class Playback:
                 cover = await self._send_song_info(event, song, file_task)
                 cover = cover or await self.music.get_cover(song["id"])
                 card_sent = await self._send_card(event, song, audio, cover)
+            elif source_key == CLOUD:
+                await self._send_song_info(event, song, file_task)
             if not ai:
                 await self._recall_messages(event, *cleanup_message_ids)
 
@@ -350,7 +433,9 @@ class Playback:
         if title and (not song.get("name") or song.get("name") == "网易云音乐"):
             song["name"] = title
         if artist and (
-            not song.get("artist") or str(song.get("artist")) == str(song.get("id"))
+            not song.get("artist")
+            or song.get("artist") == "未知歌手"
+            or str(song.get("artist")) == str(song.get("id"))
         ):
             song["artist"] = artist
 

@@ -477,7 +477,18 @@ class MessageTransport:
             extension = ".mp3"
         name = str(song.get("name", "")).strip()
         artist = str(song.get("artist", "")).strip()
-        stem = f"{name}-{artist}" if name and artist else name or artist
+        query = str(song.get("query", "")).strip()
+        if query and query.casefold() in name.casefold():
+            stem = query
+        elif (
+            name
+            and artist
+            and artist != "未知歌手"
+            and artist.casefold() not in name.casefold()
+        ):
+            stem = f"{name}-{artist}"
+        else:
+            stem = name or ("" if artist == "未知歌手" else artist)
         stem = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", stem)
         stem = re.sub(r"\s+", " ", stem).strip(" .")
         if not stem:

@@ -8,6 +8,7 @@ from astrbot.api import logger
 
 from .music_api import MusicAPI
 from .music_card import music_id
+from .song_info import _cover as _netease_cover
 
 
 CLOUD = "ncm_cloud"
@@ -27,8 +28,29 @@ def cloud_allowed(config: dict, event) -> bool:
     return str(event.get_group_id()) in groups
 
 
+TRACK_NUMBER_PREFIX = re.compile(r"^\d{1,3}\s*[.、]\s*")
+
+
 def _text(value: object) -> str:
     return " ".join(value.split())[:150] if isinstance(value, str) else ""
+
+
+def _strip_track_number(text: str) -> str:
+    cleaned = TRACK_NUMBER_PREFIX.sub("", text, count=1).strip()
+    return cleaned or text
+
+
+def _parse_cloud_title_artist(name: str, artist: str) -> tuple[str, str]:
+    """Clean raw uploaded filenames like '周杰伦 - 10.反方向的钟' when artist is missing."""
+    if artist and artist != "未知歌手":
+        return name, artist
+    parts = [part.strip() for part in re.split(r"\s+-\s+", name, maxsplit=1)]
+    if len(parts) == 2 and parts[0] and parts[1]:
+        left, right = parts
+        if TRACK_NUMBER_PREFIX.match(left) and not TRACK_NUMBER_PREFIX.match(right):
+            return _strip_track_number(left), right
+        return _strip_track_number(right), left
+    return _strip_track_number(name), ""
 
 
 def _track(row: object) -> dict | None:
@@ -40,19 +62,25 @@ def _track(row: object) -> dict | None:
     if not sid:
         return None
     filename = PurePosixPath(_text(row.get("fileName")).replace("\\", "/")).stem
-    name = _text(row.get("songName")) or _text(simple.get("name")) or filename
-    if not name:
+    raw_name = _text(row.get("songName")) or _text(simple.get("name")) or filename
+    if not raw_name:
         return None
-    artist = _text(row.get("artist"))
+    raw_artist = _text(row.get("artist"))
     artists = simple.get("ar") or simple.get("artists")
-    if not artist and isinstance(artists, list):
-        artist = " / ".join(filter(None, (
+    if not raw_artist and isinstance(artists, list):
+        raw_artist = " / ".join(filter(None, (
             _text(item.get("name")) for item in artists if isinstance(item, dict)
         )))[:150]
-    album = simple.get("al")
-    album = _text(row.get("album")) or (_text(album.get("name")) if isinstance(album, dict) else "")
+    name, artist = _parse_cloud_title_artist(raw_name, raw_artist)
+    album_obj = simple.get("al")
+    album = _text(row.get("album")) or (
+        _text(album_obj.get("name")) if isinstance(album_obj, dict) else ""
+    )
+    cover = ""
+    if isinstance(album_obj, dict):
+        cover = _netease_cover(album_obj.get("picUrl"))
     return {"id": sid, "source": CLOUD, "name": name, "artist": artist or "未知歌手",
-            "cover": "", "album": album}
+            "cover": cover, "album": album}
 
 
 class CloudCatalog:
