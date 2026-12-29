@@ -7,10 +7,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from astrbot_plugin_music_pro.core.daily import DailyHistory, parse_plans
-from astrbot_plugin_music_pro.core.music_api import DownloadSource, MusicAPI
-from astrbot_plugin_music_pro.core.song_info import SongInfo
-from astrbot_plugin_music_pro.main import MusicPlugin
+from astrbot_plugin_atri_music.core.daily import DailyHistory, parse_plans
+from astrbot_plugin_atri_music.core.music_api import DownloadSource, MusicAPI
+from astrbot_plugin_atri_music.core.song_info import SongInfo
+from astrbot_plugin_atri_music.main import MusicPlugin
 
 
 ROW = dict(platform_id="bot", group_id="123", playlist_id="456")
@@ -78,7 +78,7 @@ def test_daily_delivery_and_restart(tmp_path):
         plan = parse_plans([ROW])[0]
         DailyHistory(tmp_path, 123, TODAY - timedelta(days=31)).record(2)
         DailyHistory(tmp_path, 123, TODAY - timedelta(days=30)).record(1)
-        with patch("astrbot_plugin_music_pro.core.song_poster.render_poster", return_value=b"png"):
+        with patch("astrbot_plugin_atri_music.core.song_poster.render_poster", return_value=b"png"):
             assert await plugin._push_daily(plan, TODAY)
             assert await plugin._push_daily(plan, TODAY)
         plugin.music.playlist_ids.assert_awaited_once_with(456)
@@ -126,7 +126,7 @@ def test_scheduler_retries_then_waits_until_next_day(tmp_path):
         plugin._push_daily = AsyncMock(side_effect=[False, True, True])
         plan = parse_plans([ROW])[0]
         with (
-            patch("astrbot_plugin_music_pro.main.datetime") as clock,
+            patch("astrbot_plugin_atri_music.core.daily_workflow.datetime") as clock,
             patch("asyncio.sleep", new_callable=AsyncMock) as sleep,
         ):
             clock.now.side_effect = [
@@ -144,6 +144,64 @@ def test_scheduler_retries_then_waits_until_next_day(tmp_path):
         assert [call.args for call in plugin._push_daily.await_args_list] == [
             (plan, TODAY), (plan, TODAY), (plan, TODAY + timedelta(days=1))
         ]
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_mixed_plan_and_literal_greeting():
+    assert not parse_plans([dict(ROW, playlist_id=value)
+                            for value in ("1,bad", "， ; ", "0,1", "-1", "1.5")])
+    plan, = parse_plans([dict(
+        ROW, playlist_id="456，789 456、123; 321\n555",
+        greeting="{date} {weekday} {song} · {artist} ({playlist_id}) {unknown}",
+    )])
+    assert plan.playlist_ids == (456, 789, 123, 321, 555)
+    song = {"name": "{artist}", "artist": r"A\1"}
+    assert plan.render_greeting(song, TODAY, 789) == (
+        r"2026-12-23 星期三 {artist} · A\1 (789) {unknown}"
+    )
+
+
+def test_mixed_pool_limits_concurrency_and_deduplicates():
+    async def run():
+        active = peak = 0
+        plan, = parse_plans([dict(ROW, playlist_id="1,2,3,4,5,6,1")])
+
+        async def fetch(pid):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            if pid == 2:
+                raise TimeoutError()
+            return [pid, 7] if pid != 6 else []
+
+        tracks, failed = await plan.load_tracks(fetch)
+        assert tracks == {1: 1, 3: 3, 4: 4, 5: 5, 7: 1}
+        assert failed == 2 and peak == 3
+
+    asyncio.run(run())
+
+
+def test_mixed_daily_history_and_partial_retry(tmp_path):
+    async def run():
+        plugin, action = make_plugin(tmp_path)
+        plan, = parse_plans([dict(
+            ROW, playlist_id="456,789,456", greeting="{playlist_id}《{song}》— {artist}",
+        )])
+        plugin._send_daily_media = AsyncMock(return_value=(True, True))
+        DailyHistory(tmp_path, 123, TODAY - timedelta(days=3)).record(1)
+        plugin.music.playlist_ids.side_effect = [[1], [], [1], [1, 2]]
+        assert not await plugin._push_daily(plan, TODAY)
+        action.assert_not_awaited()
+        assert await plugin._push_daily(plan, TODAY)
+        plugin.music.get_download_source.assert_awaited_once_with(2, "lossless", lossless_only=True)
+        assert action.await_args.kwargs["message"][0]["data"]["text"] == "789《歌名》— 歌手"
+        assert DailyHistory(tmp_path, 123, TODAY).entries[TODAY.isoformat()] == 2
+        assert await plugin._push_daily(parse_plans([ROW])[0], TODAY)
+        action.assert_awaited_once()
         await plugin.terminate()
 
     asyncio.run(run())

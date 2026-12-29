@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from astrbot_plugin_music_pro.core.broadcast import (
+from astrbot_plugin_atri_music.core.broadcast import (
     MAX_GREETING_LENGTH,
     MAX_LISTED_GROUPS,
     BroadcastGroup,
@@ -22,9 +22,9 @@ from astrbot_plugin_music_pro.core.broadcast import (
     parse_group_list,
     parse_group_selection,
 )
-from astrbot_plugin_music_pro.core.lyrics import LyricLine, Lyrics
-from astrbot_plugin_music_pro.core.music_api import DownloadSource, MusicAPI
-from astrbot_plugin_music_pro.main import MusicPlugin, PendingSelection
+from astrbot_plugin_atri_music.core.lyrics import LyricLine, Lyrics
+from astrbot_plugin_atri_music.core.music_api import DownloadSource, MusicAPI
+from astrbot_plugin_atri_music.main import MusicPlugin, PendingSelection
 
 
 class FakeEvent:
@@ -420,7 +420,7 @@ def test_broadcast_cancel_and_empty_group_list():
     asyncio.run(run())
 
 
-def test_execute_broadcast_delivers_all_five_items_in_order_and_reuses_media():
+def test_execute_broadcast_delivers_all_five_items_in_order_and_reuses_media(tmp_path):
     async def run():
         calls = []
 
@@ -461,8 +461,13 @@ def test_execute_broadcast_delivers_all_five_items_in_order_and_reuses_media():
             ],
         )
 
+        plugin.history.path = tmp_path / "broadcast.db"
         with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
             await plugin._execute_broadcast(event, session)
+
+        for group in ("1001", "1002"):
+            result = plugin.history.report("bot-1", group)
+            assert "群发 1/1" in result and "lossless 1" in result
 
         # Shared fetches happen only once
         plugin.music.get_download_source.assert_awaited_once_with(99, "lossless")

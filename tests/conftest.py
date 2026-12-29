@@ -4,6 +4,13 @@ import types
 from pathlib import Path
 
 
+# Load this checkout under the plugin ID even when its directory still has the old name.
+package_name = "astrbot_plugin_atri_music"
+package = types.ModuleType(package_name)
+package.__path__ = [str(Path(__file__).resolve().parents[1])]
+sys.modules[package_name] = package
+
+
 try:
     import astrbot.api  # noqa: F401
 except ModuleNotFoundError:
@@ -56,7 +63,7 @@ except ModuleNotFoundError:
             return self.url or self.file
 
     class StarTools:
-        data_dir = Path(tempfile.mkdtemp(prefix="music_pro_tests_"))
+        data_dir = Path(tempfile.mkdtemp(prefix="atri_music_tests_"))
 
         @classmethod
         def get_data_dir(cls, plugin_name=None):

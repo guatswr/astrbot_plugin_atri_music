@@ -126,7 +126,7 @@ def test_voice_does_not_wait_for_file_and_both_sends_overlap(same_quality):
         plugin._send_voice = voice
         plugin._send_aiocqhttp_download_file = upload
         plugin._schedule_lyrics = lambda *args: finished.append("lyrics")
-        with patch("astrbot_plugin_music_pro.core.song_poster.render_poster",
+        with patch("astrbot_plugin_atri_music.core.song_poster.render_poster",
                    return_value=b"test") as render:
             sent = await asyncio.wait_for(plugin._send_song(FakeEvent(), dict(SONG)), 2)
             assert sent and render.call_args.args[2] == ""

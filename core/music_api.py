@@ -131,11 +131,11 @@ class MusicAPI:
                 timeout=REQUEST_TIMEOUT,
             ) as resp:
                 if resp.status != 200:
-                    logger.warning(f"API 请求失败: HTTP {resp.status} ({url})")
+                    logger.warning(f"API 请求失败: HTTP {resp.status}")
                     return None
                 return await resp.json(content_type=None)
         except (aiohttp.ClientError, TimeoutError, ValueError) as e:
-            logger.warning(f"API 请求异常 ({url}): {type(e).__name__}: {e}")
+            logger.warning(f"API 请求异常: {type(e).__name__}")
             return None
 
     async def _get_session(self):
@@ -222,29 +222,51 @@ class MusicAPI:
         result = data.get("result")
         if not isinstance(result, dict):
             return []
-        raw_songs = result.get("songs", [])
+        return self._parse_songs(result.get("songs"), limit)
+
+    async def similar_songs(self, song_id: int) -> list[dict]:
+        """Resolve NetEase recommendations without reusing a previous media URL."""
+        sid = music_id(song_id)
+        if not sid or self.configuration_error:
+            return []
+        data = await self._get_json(
+            self._api_url("simi/song"), params={"id": sid, "limit": 10}, use_auth=True
+        )
+        if not isinstance(data, dict) or data.get("code") != 200:
+            return []
+        return self._parse_songs(data.get("songs"), 10, exclude=sid)
+
+    @staticmethod
+    def _parse_songs(raw_songs: object, limit: int, exclude: int | None = None) -> list[dict]:
         if not isinstance(raw_songs, list):
             return []
 
         songs = []
+        seen = {exclude}
         for item in raw_songs:
-            if not isinstance(item, dict) or item.get("id") is None:
+            if not isinstance(item, dict):
                 continue
-            artists = item.get("artists", [])
-            first_artist = (
-                artists[0] if isinstance(artists, list) and artists else {}
-            )
-            artist = (
-                first_artist.get("name") or "未知歌手"
-                if isinstance(first_artist, dict)
-                else "未知歌手"
-            )
+            sid = music_id(item.get("id"))
+            title = item.get("name")
+            if not sid or sid in seen or not isinstance(title, str) or not title.strip():
+                continue
+            seen.add(sid)
+            artists = item.get("artists") or item.get("ar")
+            names = [
+                row["name"].strip() for row in (artists if isinstance(artists, list) else [])
+                if isinstance(row, dict) and isinstance(row.get("name"), str)
+                and row["name"].strip()
+            ]
+            artist = names[0] if names else "未知歌手"
             songs.append({
-                "id": item["id"],
-                "name": item.get("name") or "未知歌曲",
+                "id": sid,
+                "name": title.strip(),
                 "artist": artist,
+                **({"credits": " / ".join(names)} if len(names) > 1 else {}),
                 "cover": "",
             })
+            if len(songs) >= limit:
+                break
         return songs
 
     async def get_guide_art(self, url: str) -> bytes:
@@ -528,7 +550,7 @@ class MusicAPI:
         preview_url = ""
         async for song in self._song_sources(song_id, selected_quality, shared_requests):
             audio_url = song["url"]
-            if not song.get("freeTrialInfo"):
+            if song.get("freeTrialInfo") is None:
                 return audio_url
             if not preview_url:
                 preview_url = audio_url
@@ -641,10 +663,11 @@ class MusicAPI:
 
     @staticmethod
     def format_search_result(songs: list, operation: str = "play") -> str:
-        action = "准备群发" if operation == "broadcast" else "播放"
+        action = {"broadcast": "准备群发", "favorite": "收藏"}.get(operation, "播放")
         lines = ["高性能的亚托莉为你找到了这些歌曲！"]
         for i, s in enumerate(songs, 1):
-            source = "[曲库] " if s.get("source") == "library" else ""
+            key = s.get("source", "netease")
+            source = {"library": "[曲库] ", "netease": "", "ncm_cloud": "[云盘] "}.get(key, f"[{key}] ")
             lines.append(f"{i}. {source}{s['name']} - {s['artist']}")
         lines.append("──────────────")
         lines.append(f"回复数字序号，亚托莉马上为你{action}♪")

@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   publish:
-    if: github.repository == 'guatswr/astrbot_plugin_music_pro'
+    if: github.repository == 'guatswr/astrbot_plugin_atri_music'
     runs-on: ubuntu-latest
     steps:
       - name: Publish plugin package and changelog
@@ -22,7 +22,7 @@ jobs:
           grep -Fx "version: $GITHUB_REF_NAME" metadata.yaml
           awk '/^## / {section++} section == 1 && !/^## /' CHANGELOG.md > ../notes.md
           test -s ../notes.md
-          package="astrbot_plugin_music_pro-$GITHUB_REF_NAME.zip"
+          package="astrbot_plugin_atri_music-$GITHUB_REF_NAME.zip"
           zip -qr "../$package" main.py core metadata.yaml _conf_schema.json requirements.txt README.md CHANGELOG.md LICENSE
           gh release create "$GITHUB_REF_NAME" "../$package" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "v1.7.0 网易云卡片自动下载与音质回退" --notes-file ../notes.md

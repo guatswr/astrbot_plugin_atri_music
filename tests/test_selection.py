@@ -9,15 +9,15 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from astrbot.api.message_components import File
-from astrbot_plugin_music_pro.main import (
+from astrbot_plugin_atri_music.main import (
     MAX_LIBRARY_FILE_SIZE,
     LibraryUploadSession,
     MusicPlugin,
     PendingSelection,
 )
-from astrbot_plugin_music_pro.core.music_api import DownloadSource
-from astrbot_plugin_music_pro.core.song_info import SongInfo
-from astrbot_plugin_music_pro.core.local_library import LocalMusicLibrary
+from astrbot_plugin_atri_music.core.music_api import DownloadSource
+from astrbot_plugin_atri_music.core.song_info import SongInfo
+from astrbot_plugin_atri_music.core.local_library import LocalMusicLibrary
 
 
 class FakeEvent:
@@ -439,9 +439,10 @@ def test_search_list_message_id_is_stored_for_recall():
         yielded = [result async for result in plugin.on_search(event)]
 
         assert yielded == []
+        assert "source" not in songs[0]
         plugin._set_pending_selection.assert_awaited_once_with(
             event,
-            songs,
+            [dict(songs[0], source="netease")],
             101,
             operation="play",
         )
@@ -573,8 +574,8 @@ def test_upload_error_checks_group_files_before_retry_and_redacts_log():
         ]:
             action = AsyncMock(side_effect=[failed, {"files": [entry]}, {"retcode": 0}])
             event.bot = SimpleNamespace(api=SimpleNamespace(call_action=action))
-            with patch("astrbot_plugin_music_pro.main.time.time", return_value=100), patch(
-                "astrbot_plugin_music_pro.main.logger"
+            with patch("astrbot_plugin_atri_music.core.transport.time.time", return_value=100), patch(
+                "astrbot_plugin_atri_music.core.transport.logger"
             ) as log:
                 assert await plugin._send_aiocqhttp_download_file(
                     event, "Song.flac", url, 35410798
@@ -1000,7 +1001,7 @@ def test_play_poster_shows_selected_quality_and_precedes_voice_and_file():
         plugin._send_card = card
         plugin._send_aiocqhttp_download_file = upload
         with patch(
-            "astrbot_plugin_music_pro.core.song_poster.render_poster",
+            "astrbot_plugin_atri_music.core.song_poster.render_poster",
             return_value=b"image"
         ) as render:
             await plugin._send_song(

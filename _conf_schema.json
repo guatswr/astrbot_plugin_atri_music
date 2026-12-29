@@ -11,6 +11,24 @@
         "type": "string",
         "default": ""
     },
+    "cloud_enabled": {
+        "description": "点歌接入网易云个人云盘",
+        "hint": "默认关闭。使用 nodejs_cookie 所属账号的云盘。开启后仅 AstrBot 管理员和白名单群成员可用，群内搜索结果和音频全群可见。",
+        "type": "bool",
+        "default": false
+    },
+    "cloud_groups": {
+        "description": "允许使用云盘的群号",
+        "hint": "多个群号用逗号或空格分隔，留空仅管理员可用。同一群号在不同平台实例上均生效。",
+        "type": "string",
+        "default": ""
+    },
+    "record_group_music": {
+        "description": "记录群聊音乐发送结果",
+        "hint": "本地保存平台、群号、发送者 ID、歌曲信息和发送结果，写入时清理超过 365 天的记录。开启后群成员可查本群排行及本人记录，回复对全群可见。关闭后停止统计和上一首查询，不影响手动收藏和日推去重。",
+        "type": "bool",
+        "default": true
+    },
     "daily_music": {
         "description": "每日推歌",
         "hint": "每群添加一项，留空关闭。随机选择该群过去 30 天未推送的无损歌曲。",
@@ -24,7 +42,13 @@
                     "enabled": {"type": "bool", "description": "启用", "default": true},
                     "platform_id": {"type": "string", "description": "AstrBot 机器人平台实例 ID（aiocqhttp）", "default": ""},
                     "group_id": {"type": "string", "description": "QQ 群号", "default": ""},
-                    "playlist_id": {"type": "string", "description": "网易云歌单 ID（纯数字）", "default": ""},
+                    "playlist_id": {"type": "string", "description": "网易云歌单 ID（多个用逗号或空格分隔）", "default": ""},
+                    "greeting": {
+                        "type": "string",
+                        "description": "日推问候语",
+                        "hint": "留空沿用原问候。支持 {song} 歌名、{artist} 歌手、{date} 日期、{weekday} 星期和 {playlist_id} 来源歌单 ID。",
+                        "default": ""
+                    },
                     "time": {"type": "string", "description": "北京时间（HH:MM）", "default": "08:00"}
                 }
             }

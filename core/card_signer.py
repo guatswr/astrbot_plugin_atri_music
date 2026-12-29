@@ -69,7 +69,7 @@ class CardSigner:
                     return None
                 data = await resp.json(content_type=None)
         except (aiohttp.ClientError, TimeoutError, ValueError) as e:
-            logger.warning(f"OIAPI 请求失败: {type(e).__name__}: {e}")
+            logger.warning(f"OIAPI 请求失败: {type(e).__name__}")
             return None
 
         # OIAPI 返回结构: {"code": 1, "data": {...}}
@@ -78,7 +78,7 @@ class CardSigner:
             if isinstance(ark_data, dict) and ark_data.get("view") == "music":
                 return ark_data
 
-        logger.warning(f"OIAPI 返回异常: {str(data)[:300]}")
+        logger.warning("OIAPI 返回异常")
         return None
 
     async def _sign_cz(self, *, url: str, audio: str, title: str,
@@ -101,13 +101,13 @@ class CardSigner:
                     return None
                 data = await resp.json(content_type=None)
         except (aiohttp.ClientError, TimeoutError, ValueError) as e:
-            logger.warning(f"CZ 签名请求失败: {type(e).__name__}: {e}")
+            logger.warning(f"CZ 签名请求失败: {type(e).__name__}")
             return None
 
         if isinstance(data, dict) and data.get("view") == "music":
             return data
 
-        logger.warning(f"CZ 签名返回异常: {str(data)[:300]}")
+        logger.warning("CZ 签名返回异常")
         return None
 
     async def close(self):

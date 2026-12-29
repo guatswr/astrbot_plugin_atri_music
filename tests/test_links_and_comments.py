@@ -12,7 +12,7 @@ from core.music_card import parse_music_link
 from core.song_info import SongInfo, parse_song_info
 from core.song_poster import render_poster
 from test_selection import FakeEvent, MusicPlugin
-from astrbot_plugin_music_pro.core.music_api import DownloadSource
+from astrbot_plugin_atri_music.core.music_api import DownloadSource
 
 URL = (
     "https://music.163.com/#/song?id=33367332"
