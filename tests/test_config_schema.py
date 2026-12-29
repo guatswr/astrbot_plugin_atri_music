@@ -39,6 +39,6 @@ def test_atri_identity_and_legacy_data_namespace():
     root = Path(__file__).resolve().parents[1]
     metadata = (root / "metadata.yaml").read_text(encoding="utf-8").splitlines()
     assert "name: " + PLUGIN_ID in metadata
-    assert "display_name: ATRI Music · 亚托莉点歌" in metadata
+    assert "display_name: ATRI Music" in metadata
     assert _data_namespace(Path("astrbot_plugin_atri_music")) == "astrbot_plugin_atri_music"
     assert _data_namespace(Path("astrbot_plugin_music_pro")) == "astrbot_plugin_music_pro"
