@@ -1,8 +1,8 @@
 name: astrbot_plugin_atri_music
-display_name: ATRI Music · 亚托莉点歌
+display_name: ATRI Music
 desc: 支持网易云音乐、个人云盘和本地曲库的 AstrBot 点歌插件
 version: v2.1.0
-author: 一只小白
+author: Taropoi
 repo: https://github.com/guatswr/astrbot_plugin_atri_music
 support_platforms: 
     - aiocqhttp
